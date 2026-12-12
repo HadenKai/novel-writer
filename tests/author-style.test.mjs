@@ -14,7 +14,7 @@ const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'novel-author-style-'))
 process.env.NOVEL_DATA_DIR = tmpData
 
 const { startServer, stopServer, looksLikeDeliveredProse } = await import('../server/app.mjs')
-const { chatMessages } = await import('../server/ai.mjs')
+const { chatMessages, authorVoiceSection } = await import('../server/ai.mjs')
 
 let base = ''
 
@@ -99,6 +99,31 @@ test('作者亲笔样本与一键落库', { timeout: 60000 }, async () => {
   assert.equal(noChapter.status, 400)
   const noText = await j(`/api/novels/${id}/chat/persist`, 'POST', { chapter: 1, text: '   ' })
   assert.equal(noText.status, 400)
+
+  const chapterUrl = `/api/novels/${id}/chapters/2`
+  const candidate = '城门的铁锁在雾里泛着青光。巡夜人踏过满地碎石。'
+  const original = append.data.chapter.content
+  const whole = await j(chapterUrl, 'PUT', { content: candidate, expectedContent: original, aiBaseline: candidate })
+  assert.equal(whole.status, 200)
+  assert.equal(whole.data.chapter.context.source, 'generated')
+  assert.ok(!whole.data.chapter.context.manualEdits)
+  const rename = await j(chapterUrl, 'PUT', { content: candidate, title: '改题不改文' })
+  assert.equal(rename.data.chapter.context.source, 'generated')
+  const accepted = candidate + '\n\n电灯坏了三天还没有人来修。'
+  const hand = '他把零钱一枚一枚放进瓷碗。'
+  const mixed = await j(chapterUrl, 'PUT', {
+    expectedContent: candidate,
+    content: accepted + '\n' + hand,
+    aiBaseline: accepted
+  })
+  assert.equal(mixed.status, 200)
+  const latest = (await j(`/api/novels/${id}`)).data
+  const sample = authorVoiceSection(latest, 3)
+  assert.ok(sample.includes(hand))
+  assert.ok(!sample.includes('城门的铁锁') && !sample.includes('电灯坏了'))
+  const fail = await j(chapterUrl, 'PUT', { expectedContent: original, content: '此句未保存不能算作亲笔。' })
+  assert.equal(fail.status, 409)
+  assert.ok(!authorVoiceSection((await j(`/api/novels/${id}`)).data, 3).includes('此句未保存'))
 
   await stopServer()
 })

@@ -168,7 +168,7 @@ function parseJsonFile(file, fallback) {
   const fp = statFingerprint(file)
   if (!fp) return fallback
   const cached = cacheGet(file)
-  if (cached && cached.mtimeMs === fp.mtimeMs && cached.size === fp.size) return cached.value
+  if (cached && cached.mtimeMs === fp.mtimeMs && cached.size === fp.size) return structuredClone(cached.value)
   let value
   try {
     value = JSON.parse(fs.readFileSync(file, 'utf8'))
@@ -180,7 +180,8 @@ function parseJsonFile(file, fallback) {
       return fallback
     }
   }
-  cacheSet(file, { mtimeMs: fp.mtimeMs, size: fp.size, value })
+  // 缓存私有副本，事务放弃、写盘失败或调用方原地修改都不能污染下一次读取。
+  cacheSet(file, { mtimeMs: fp.mtimeMs, size: fp.size, value: structuredClone(value) })
   return value
 }
 
@@ -212,12 +213,16 @@ export function withFile(file, fn) {
   return next
 }
 
+// 同一毫秒也可能有多次保存，不能用时间戳区分临时文件。
+function tempJsonPath(file) {
+  return `${file}.${crypto.randomUUID()}.tmp`
+}
+
 // 同步原子写：临时文件 → fsync → 备份旧版 → rename
 export function writeJsonSync(file, data) {
-  // tmp 名带 pid+时间戳：事务外并发写同一文件时不会互踩同一个 .tmp
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
+  const tmp = tempJsonPath(file)
   const text = JSON.stringify(data, null, 2)
-  const fd = fs.openSync(tmp, 'w')
+  const fd = fs.openSync(tmp, 'wx')
   try {
     fs.writeFileSync(fd, text, 'utf8')
     fs.fsyncSync(fd)
@@ -241,11 +246,24 @@ export function writeJson(file, data) {
 
 /** 异步原子写：不阻塞事件循环，供 withFile 事务与新代码使用 */
 export async function writeJsonAsync(file, data) {
-  // tmp 名带 pid+时间戳：与 writeJsonSync 同样的防互踩——万一有调用绕过写队列，
-  // 也不会把别的并发写入正写到一半的 ${file}.tmp 截走（固定的 tmp 名是潜伏竞态）
-  const tmp = `${file}.${process.pid}.${Date.now()}.tmp`
   const text = JSON.stringify(data, null, 2)
-  const fh = await fs.promises.open(tmp, 'w')
+  // 独立于 withFile 的事务队列：事务内部也会调用此函数，重用同一队列会自锁。
+  const previous = asyncWrites.get(file)
+  const write = (previous || Promise.resolve()).then(() => commitJsonAsync(file, text))
+  const tail = write.catch(() => {})
+  asyncWrites.set(file, tail)
+  try {
+    await write
+  } finally {
+    if (asyncWrites.get(file) === tail) asyncWrites.delete(file)
+  }
+}
+
+const asyncWrites = new Map()
+
+async function commitJsonAsync(file, text) {
+  const tmp = tempJsonPath(file)
+  const fh = await fs.promises.open(tmp, 'wx')
   try {
     await fh.writeFile(text, 'utf8')
     await fh.sync()
@@ -266,7 +284,7 @@ export async function readJsonAsync(file, fallback) {
   const fp = await fs.promises.stat(file).catch(() => null)
   if (!fp) return fallback
   const cached = cacheGet(file)
-  if (cached && cached.mtimeMs === fp.mtimeMs && cached.size === fp.size) return cached.value
+  if (cached && cached.mtimeMs === fp.mtimeMs && cached.size === fp.size) return structuredClone(cached.value)
   let value
   try {
     value = JSON.parse(await fs.promises.readFile(file, 'utf8'))
@@ -277,7 +295,8 @@ export async function readJsonAsync(file, fallback) {
       return fallback
     }
   }
-  cacheSet(file, { mtimeMs: fp.mtimeMs, size: fp.size, value })
+  // 缓存私有副本，事务放弃、写盘失败或调用方原地修改都不能污染下一次读取。
+  cacheSet(file, { mtimeMs: fp.mtimeMs, size: fp.size, value: structuredClone(value) })
   return value
 }
 
@@ -474,8 +493,9 @@ export function pushHistory(novel, label) {
     const kept = list.slice(0, HISTORY_LIMIT)
     writeJson(file, kept)
     gcBlobs(blobDir, kept)
+    return true
   } catch {
-    /* 历史记录失败不影响主流程 */
+    return false
   }
 }
 
@@ -652,13 +672,28 @@ export async function updateChatStore(novelId, mutate) {
  * sid 为空时会自动新建一个会话（用于「没有活跃会话时直接发消息」的场景）。
  * 返回 { store, session }，便于调用方回传会话 id。
  */
-export async function saveChat(novelId, messages, sid) {
+export async function saveChat(novelId, messages, sid, guard = {}) {
   let savedSessionId = ''
   const store = await updateChatStore(novelId, s => {
+    if (
+      guard.requestId &&
+      s.sessions.some(session => session.messages.some(m => m.role === 'user' && m.requestId === guard.requestId))
+    ) {
+      throw Object.assign(new Error('这条消息已接收，请刷新会话查看结果'), { status: 409 })
+    }
     let target = findSession(s, sid)
+    if ((sid && !target) || (guard.expectEmptyStore && target)) {
+      throw Object.assign(new Error('会话已变更，请刷新后核对'), { status: 409 })
+    }
     if (!target) {
       target = { id: crypto.randomUUID(), title: '新对话', createdAt: Date.now(), updatedAt: Date.now(), messages: [] }
       s.sessions.push(target)
+    }
+    if (
+      (guard.expected && JSON.stringify(target.messages) !== JSON.stringify(guard.expected)) ||
+      (guard.checkpoint && target.messages.at(-1)?.checkpoint !== guard.checkpoint)
+    ) {
+      throw Object.assign(new Error('会话已更新，未覆盖新记录，请刷新后核对'), { status: 409 })
     }
     target.messages = (messages || []).slice(-CHAT_MSG_LIMIT)
     target.updatedAt = Date.now()
@@ -703,60 +738,70 @@ export function saveShelf(items) {
 // 软删除：整本书（正文/大纲/版本历史/研讨对话/正文块）移进 RECYCLE_DIR/<id>/，
 // 保留 meta.json 用于列表展示与恢复。
 
-/** 把一个文件/目录移到回收站目录下；返回是否搬成功 */
-function moveInto(from, to) {
-  try {
-    if (!fs.existsSync(from)) return false
-    fs.mkdirSync(path.dirname(to), { recursive: true })
-    fs.renameSync(from, to)
-    return true
-  } catch {
-    // 跨盘 rename 会 EXDEV，退化为复制 + 删除
-    try {
-      fs.cpSync(from, to, { recursive: true })
-      fs.rmSync(from, { recursive: true, force: true })
-      return true
-    } catch {
-      return false
-    }
-  }
+// 主件和 .bak 同属一个条目；绝不能因为 readJson 能回退，就只搬主件。
+function recycleFiles(id) {
+  const dir = recycleDir(id)
+  const pairs = [
+    [novelFile(id), path.join(dir, id + '.json')],
+    [historyFile(id), path.join(dir, id + '.history.json')],
+    [chatFile(id), path.join(dir, id + '.chat.json')]
+  ]
+  return [
+    ...pairs.flatMap(([src, dst]) => [
+      [src, dst],
+      [src + '.bak', dst + '.bak']
+    ]),
+    [path.join(HISTORY_DIR, id + '.blobs'), path.join(dir, id + '.blobs')]
+  ]
 }
 
-/** 整本小说移入回收站（连同 history / chat / blobs），返回回收站条目元信息 */
-export function recycleNovel(novelId) {
-  const id = String(novelId || '')
-  if (!ID_RE.test(id)) throw Object.assign(new Error('作品 ID 不合法'), { status: 400 })
-  const src = path.join(NOVELS_DIR, `${id}.json`)
-  const novel = readJson(src, null)
-  const dest = recycleDir(id)
-  fs.mkdirSync(dest, { recursive: true })
-
-  moveInto(src, path.join(dest, `${id}.json`))
-  moveInto(historyFile(id), path.join(dest, `${id}.history.json`))
-  moveInto(path.join(HISTORY_DIR, `${id}.blobs`), path.join(dest, `${id}.blobs`))
-  moveInto(chatFile(id), path.join(dest, `${id}.chat.json`))
-  // 清理**源目录**里残留的 .bak，避免「彻底删除后旧正文复活」。
-  // 旧实现删的是回收站目录 dest 下的 .bak —— 但 moveInto 搬走的是主文件，那几个名字在
-  // dest 下根本不存在；真正的 <id>.json.bak 留在 data/novels/ 里，带完整正文，
-  // 而且永远不会被「只保留最近 7 份」的备份清理碰到（它只匹配 auto_*.json）。
-  // 结果是每走一次「删除 → 彻底删除」，data/ 里就多一份已删作品的完整副本。
-  for (const f of [`${src}.bak`, `${historyFile(id)}.bak`, `${chatFile(id)}.bak`]) {
+// 直接查磁盘，不以读缓存或 fallback 值证明某个文件可以恢复。
+function recoverableNovel(file) {
+  for (const source of [file, file + '.bak']) {
     try {
-      fs.unlinkSync(f)
-    } catch {
-      /* 不存在即可 */
+      const novel = JSON.parse(fs.readFileSync(source, 'utf8'))
+      if (novel && typeof novel === 'object' && !Array.isArray(novel)) return { novel, source }
+    } catch (error) {
+      if (error.code !== 'ENOENT' && !(error instanceof SyntaxError)) throw error
     }
   }
+  throw new Error('作品原件与备份均缺失或损坏，未处理现有文件')
+}
 
+/** 整本小说移入回收站；最后发布元信息，任一步失败都不报告成功。 */
+export function recycleNovel(novelId) {
+  const id = String(novelId || '')
+  const dest = recycleDir(id)
+  const files = recycleFiles(id)
+  const { novel, source: manuscript } = recoverableNovel(novelFile(id))
+  const at = Date.now()
   const meta = {
     id,
-    title: novel?.title || '未命名小说',
-    genre: novel?.genre || '',
-    at: Date.now(),
-    deletedAt: Date.now(),
-    chapters: (novel?.chapters || []).length
+    title: novel.title || '未命名小说',
+    genre: novel.genre || '',
+    at,
+    deletedAt: at,
+    chapters: (novel.chapters || []).length
   }
-  writeJson(path.join(dest, 'meta.json'), meta)
+  fs.mkdirSync(dest) // 排他创建，旧条目（含未完成的搬移）不可覆盖。
+  const moved = []
+  try {
+    for (const [src, dst] of files) {
+      if (src !== manuscript && !fs.lstatSync(src, { throwIfNoEntry: false })) continue
+      fs.renameSync(src, dst)
+      moved.push([src, dst])
+      jsonReadCache.delete(src)
+      jsonReadCache.delete(dst)
+    }
+    writeJson(path.join(dest, 'meta.json'), meta)
+  } catch (error) {
+    for (const [src, dst] of moved.reverse()) {
+      if (fs.lstatSync(src, { throwIfNoEntry: false })) throw new Error('回滚目标冲突，原件保留于 ' + dest)
+      fs.renameSync(dst, src)
+    }
+    fs.rmSync(dest, { recursive: true })
+    throw error
+  }
   return meta
 }
 
@@ -770,6 +815,7 @@ export function recycleList() {
     return out
   }
   for (const d of dirs) {
+    if (!ID_RE.test(d)) continue
     const meta = readJson(path.join(RECYCLE_DIR, d, 'meta.json'), null)
     if (meta && meta.id) out.push(meta)
   }
@@ -784,72 +830,59 @@ export function restoreRecycle(novelId) {
   const meta = readJson(path.join(dir, 'meta.json'), null)
   if (!meta) return null
 
-  const entries = [
-    [path.join(dir, `${id}.json`), path.join(NOVELS_DIR, `${id}.json`)],
-    [path.join(dir, `${id}.history.json`), historyFile(id)],
-    [path.join(dir, `${id}.blobs`), path.join(HISTORY_DIR, `${id}.blobs`)],
-    [path.join(dir, `${id}.chat.json`), chatFile(id)]
-  ]
-  if (!fs.existsSync(entries[0][0])) throw new Error('回收站缺少作品原件，已保留现有恢复文件')
-  const present = entries.filter(([source]) => fs.existsSync(source))
-  // 先检查目标，禁止覆盖已经存在的作品；全部复制成功才删除回收站。
-  for (const [, target] of present) {
-    if (fs.existsSync(target)) throw new Error('目标位置已有同 ID 数据，请先处理冲突；回收站原件已保留')
+  const files = recycleFiles(id)
+  const { source: manuscript } = recoverableNovel(files[0][1])
+  // 旧条目可能只有主件。即使某个附属件不在回收站，也不能与现存的同 ID 数据混合。
+  for (const [target] of files) {
+    if (fs.lstatSync(target, { throwIfNoEntry: false })) {
+      throw new Error('目标位置已有同 ID 数据，请先处理冲突；回收站原件已保留')
+    }
   }
-  const copied = []
+
+  const token = crypto.randomUUID()
+  const retired = path.join(RECYCLE_DIR, '.restored-' + token)
+  const staged = []
+  const published = []
   try {
-    for (const [source, target] of present) {
+    for (const [target, archived] of files) {
+      const source = target === files[0][0] ? manuscript : archived
+      if (source !== manuscript && !fs.lstatSync(source, { throwIfNoEntry: false })) continue
       fs.mkdirSync(path.dirname(target), { recursive: true })
-      copied.push(target)
-      fs.cpSync(source, target, { recursive: true, force: false, errorOnExist: true })
+      const tmp = target + '.' + token + '.tmp'
+      staged.push([tmp, target])
+      fs.cpSync(source, tmp, { recursive: true, force: false, errorOnExist: true })
     }
+    for (const [tmp, target] of staged) {
+      if (fs.lstatSync(target, { throwIfNoEntry: false })) throw new Error('恢复期间目标位置出现同 ID 数据')
+      fs.renameSync(tmp, target)
+      published.push(target)
+      jsonReadCache.delete(target)
+    }
+    // 原子摘下回收站条目；失败时原件和 meta 仍齐全，可以重试。
+    fs.renameSync(dir, retired)
   } catch (error) {
-    for (const target of copied.reverse()) {
-      try {
-        fs.rmSync(target, { recursive: true, force: true })
-      } catch {
-        /* 原件仍在回收站 */
-      }
-    }
+    for (const target of published.reverse()) fs.rmSync(target, { recursive: true, force: true })
     throw new Error('恢复未完成，回收站原件已保留：' + error.message)
+  } finally {
+    for (const [tmp] of staged) fs.rmSync(tmp, { recursive: true, force: true })
   }
   try {
-    fs.rmSync(dir, { recursive: true, force: true })
-  } catch {
-    /* 残留目录无害 */
+    fs.rmSync(retired, { recursive: true })
+  } catch (error) {
+    appendLog('recycle', '恢复已提交，临时目录清理失败：' + error.message)
   }
   return meta
 }
 
-/**
- * 彻底删除回收站里的一项；顺带扫掉源目录里遗留的 .bak。
- * 返回是否真的删掉了东西，供调用方判断「本来就是空的」还是「删干净了」。
- */
+/** 只删除已发布的回收站条目，不能推定活动目录中的同名备份归旧条目所有。 */
 export function purgeRecycle(novelId) {
   const id = String(novelId || '')
   if (!ID_RE.test(id)) return false
-  let removed = false
-  try {
-    fs.rmSync(recycleDir(id), { recursive: true, force: true })
-    removed = true
-  } catch {
-    /* 已不存在 */
+  const dir = recycleDir(id)
+  if (!fs.lstatSync(dir, { throwIfNoEntry: false })) return false
+  if (readJson(path.join(dir, 'meta.json'), null)?.id !== id) {
+    throw new Error('回收站元信息缺失或损坏，已保留原件')
   }
-  // 软删除把主文件搬进回收站，源目录只会剩 .bak。它们带着完整正文，留着等于「删了但没删干净」。
-  // 这里兜底再扫一次：老版本留下的残留、以及 recycleNovel 那次 unlink 失败的漏网文件都能清掉。
-  for (const f of [
-    path.join(NOVELS_DIR, `${id}.json.bak`),
-    path.join(HISTORY_DIR, `${id}.json.bak`),
-    path.join(CHATS_DIR, `${id}.json.bak`)
-  ]) {
-    try {
-      if (fs.existsSync(f)) {
-        fs.unlinkSync(f)
-        removed = true
-      }
-    } catch {
-      /* 清理失败不阻塞删除 */
-    }
-  }
-  return removed
+  fs.rmSync(dir, { recursive: true })
+  return true
 }

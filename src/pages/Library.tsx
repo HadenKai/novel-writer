@@ -3,6 +3,7 @@ import './preview.css'
 import type { ReactNode } from 'react'
 import { Link, useParams } from 'react-router-dom'
 import { api } from '../lib/api'
+import { copyText } from '../lib/clipboard'
 import { useNovel } from '../lib/hooks/useNovel'
 import { useJob } from '../lib/hooks/useJob'
 import { useModels } from '../lib/hooks/useModels'
@@ -531,15 +532,10 @@ export default function Library() {
     if (!current) return
     const text = `第${current.index}章 ${draftTitleRef.current.trim() || current.title}\n\n${draftContentRef.current}`
     try {
-      await navigator.clipboard.writeText(text)
+      await copyText(text)
     } catch {
-      // Electron 剪贴板权限被拒时的兜底
-      const ta = document.createElement('textarea')
-      ta.value = text
-      document.body.appendChild(ta)
-      ta.select()
-      document.execCommand('copy')
-      ta.remove()
+      toast.error('复制失败，请选中正文手动复制。')
+      return
     }
     setCopied(true)
     setTimeout(() => setCopied(false), 1500)
@@ -564,7 +560,12 @@ export default function Library() {
     setSaveError('')
     const p = (async (): Promise<boolean> => {
       try {
-        const result = await api.updateChapter(id, base.index, { title, content })
+        const result = await api.updateChapter(id, base.index, {
+          title,
+          content,
+          expectedContent: base.content,
+          expectedTitle: base.title
+        })
         if (!result.ok) throw new Error('服务端未确认保存，请重试。')
         // 请求快照成为新基线，不回填 textarea，保存期间的继续编辑始终保留。
         if (activeIdRef.current === id && draftBaseRef.current === base) {

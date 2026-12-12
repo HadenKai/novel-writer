@@ -188,9 +188,13 @@ test('旧数据迁移：单数幻影字段合并回复数字段后清除', { tim
   }
 })
 
-test('删整章留历史快照：deleteParagraph 删光全章时 pushHistory', () => {
+test('删整章需要高风险授权，获授权才会删空并留历史快照', () => {
   const novel = baseNovel()
+  const denied = applyChatActions(novel, [{ type: 'deleteParagraph', chapter: 1, text: '{"start":1,"count":0}' }])
+  assert.equal(denied[0].status, 'rejected')
+  assert.match(novel.chapters[0].content, /第一段/)
   const applied = applyChatActions(novel, [{ type: 'deleteParagraph', chapter: 1, text: '{"start":1,"count":0}' }], {
+    allowDangerous: true,
     models: []
   })
   assert.equal(applied[0].status, 'applied')
@@ -215,10 +219,10 @@ test('删除部分段落不触发历史快照（动作快照已够撤销）', ()
   assert.equal(fs.existsSync(path.join(tmpData, 'history', 'cov-partial.json')), false)
 })
 
-test('管家自愈回环：动作被拒后把拒因回喂，模型改对并成功落库', { timeout: 40000 }, async () => {
+// 每次新建临时书和模型。模型请求只发给当前 loopback relay，书稿、会话均从盘上复核。
+async function runActionChat(rounds, { prepare, allowDangerous = false, useWeb = false } = {}) {
   const received = []
-  // 假中转站：第 1 次给一个必然被拒的动作（insertParagraph 的 replacement 为空），
-  // 第 2 次给修正后的合法动作。同时记录请求体，用来断言回执确实发出去了。
+  let childRequests = 0
   const relay = http.createServer((req, res) => {
     if (!req.url.includes('/chat/completions')) {
       res.writeHead(404).end('no')
@@ -227,12 +231,11 @@ test('管家自愈回环：动作被拒后把拒因回喂，模型改对并成�
     let raw = ''
     req.on('data', c => (raw += c))
     req.on('end', () => {
-      received.push(raw)
-      const first = received.length === 1
-      const action = first
-        ? { type: 'insertParagraph', chapter: 1, text: '{"start":1,"replacement":""}' }
-        : { type: 'insertParagraph', chapter: 1, text: '{"start":1,"replacement":"修正后插入的段落。"}' }
-      const content = `好的。\n\n\`\`\`json\n${JSON.stringify({ actions: [action] })}\n\`\`\``
+      const isChild = JSON.parse(raw).model === 'child'
+      if (isChild) childRequests++
+      else received.push(raw)
+      const actions = rounds[received.length - 1] || []
+      const content = isChild ? '灵感任务完成。' : `好的。\n\n\`\`\`json\n${JSON.stringify({ actions })}\n\`\`\``
       res.writeHead(200, { 'Content-Type': 'text/event-stream' })
       res.write('data: ' + JSON.stringify({ choices: [{ delta: { content }, finish_reason: 'stop' }] }) + '\n\n')
       res.write('data: [DONE]\n\n')
@@ -258,7 +261,15 @@ test('管家自愈回环：动作被拒后把拒因回喂，模型改对并成�
       })
     ).json()
 
-    const novel = await (await post('/api/novels', { title: '回环测试书', genre: '测试' })).json()
+    const child = await (
+      await post('/api/models', {
+        name: '后台任务模拟',
+        baseUrl: `${relayBase}/v1`,
+        apiKey: 'sk-test',
+        model: 'child'
+      })
+    ).json()
+    const novel = await (await post('/api/novels', { title: '回环测试书', genre: '测试', modelId: child.id })).json()
     // 正文必须走导入接口写入：PUT /api/novels/:id 刻意不接受 chapters（章节有专用接口）
     const imported = await (
       await post(`/api/novels/${novel.id}/import`, {
@@ -267,13 +278,17 @@ test('管家自愈回环：动作被拒后把拒因回喂，模型改对并成�
       })
     ).json()
     assert.ok(imported.chapters >= 1, '导入应至少生成一章正文')
+    const file = path.join(tmpData, 'novels', `${novel.id}.json`)
+    prepare?.(file)
 
     const chat = await (
       await post('/api/chat', {
         novelId: novel.id,
-        message: '在第 1 章开头插一段',
+        message: '请执行本轮委托的编辑',
         modelId: model.id,
-        applyActions: true
+        applyActions: true,
+        useWeb,
+        allowDangerous
       })
     ).json()
     assert.ok(chat.jobId)
@@ -286,27 +301,222 @@ test('管家自愈回环：动作被拒后把拒因回喂，模型改对并成�
     }
     assert.equal(job.status, 'done', `对话任务应正常结束，实际：${job.status} ${job.error || ''}`)
 
-    // 回环确实发生了：模型被调用了两次
-    assert.equal(received.length, 2, `应触发一次自愈重试，实际请求 ${received.length} 次`)
-    // 第二次请求里带上了系统回执与拒因
-    assert.match(received[1], /系统回执/)
-    assert.match(received[1], /插入内容为空/)
-    // 并且附上了该动作对 text 形态的要求（注册表提供的纠正建议）
-    assert.match(received[1], /JSON/)
-
-    // 修正后的动作真的落库了
+    for (const started of job.actions.filter(a => a.status === 'started')) {
+      for (let i = 0; i < 60; i++) {
+        const childJob = await (await fetch(`${base}/api/jobs/${started.jobId}`)).json()
+        if (childJob.status === 'done') break
+        assert.equal(childJob.status, 'running', childJob.error)
+        await new Promise(r => setTimeout(r, 50))
+      }
+    }
+    const recycled = !fs.existsSync(file)
+    const archive = path.join(tmpData, 'recycle', novel.id)
+    const sessionFile = recycled
+      ? path.join(archive, `${novel.id}.chat.json`)
+      : path.join(tmpData, 'chats', `${novel.id}.json`)
+    const stored = JSON.parse(fs.readFileSync(sessionFile, 'utf8'))
+    const last = stored.sessions.find(s => s.id === chat.sessionId).messages.at(-1)
+    assert.deepEqual(last.actions, job.actions, '会话与任务应展示相同的逐项回执')
     const after = await (await fetch(`${base}/api/novels/${novel.id}`)).json()
-    assert.match(after.chapters[0].content, /修正后插入的段落。/)
-
-    // 同一条消息的动作快照里同时能看到「被拒的原动作」与「修正后的动作」
-    assert.equal(job.actions.length, 2)
-    assert.equal(job.actions[0].status, 'rejected')
-    assert.equal(job.actions[1].status, 'applied')
+    const diskFile = recycled ? path.join(archive, `${novel.id}.json`) : file
+    const disk = JSON.parse(fs.readFileSync(diskFile, 'utf8'))
+    const contents = book => book.chapters.map(c => [c.index, c.content])
+    if (!recycled) assert.deepEqual(contents(after), contents(disk), '读取缓存不能显示写盘失败的改稿')
+    return { received, job, last, disk, childRequests, recycled }
   } finally {
     relay.close()
     await stopServer()
   }
+}
+
+const append = { type: 'appendChapter', chapter: 1, text: '只追加一次。' }
+const badInsert = { type: 'insertParagraph', chapter: 1, start: 1, replacement: '' }
+const fixedInsert = { type: 'insertParagraph', chapter: 1, text: { start: 1, replacement: '修正后插入的段落。' } }
+
+test('自愈只修原拒项，忽略重复追加、后台任务、越权目标及多余修正', async () => {
+  const task = { type: 'inspire' }
+  const { received, disk, job, childRequests } = await runActionChat([
+    [append, { ...append, text: '同章第二次合法追加。' }, task, badInsert],
+    [
+      append,
+      task,
+      { type: 'title', text: '未委托书名' },
+      { ...fixedInsert, chapter: 2 },
+      { ...badInsert, start: 2, replacement: '越段' },
+      fixedInsert,
+      fixedInsert
+    ]
+  ])
+  assert.equal(received.length, 2)
+  assert.match(received[1], /系统回执/)
+  assert.match(received[1], /插入内容为空/)
+  assert.match(received[1], /JSON/)
+  assert.equal(childRequests, 1)
+  assert.equal(disk.title, '回环测试书')
+  assert.deepEqual(
+    disk.chapters.map(c => c.content),
+    ['修正后插入的段落。\n\n第一段。\n\n第二段。\n\n第三段。\n\n只追加一次。\n\n同章第二次合法追加。']
+  )
+  assert.deepEqual(
+    job.actions.map(a => a.status),
+    ['applied', 'applied', 'started', 'rejected', 'applied']
+  )
 })
+
+test('同章追加成功与被拒并存，重发不能消费原拒项的修正名额', async () => {
+  const { disk, job } = await runActionChat([
+    [append, { ...append, text: '' }],
+    [
+      { ...append, chapterIndex: 1, title: '无关字段' },
+      { ...append, text: '补上空追加。' },
+      { ...append, text: '多余的修正。' }
+    ]
+  ])
+  assert.equal(disk.chapters[0].content, '第一段。\n\n第二段。\n\n第三段。\n\n只追加一次。\n\n补上空追加。')
+  assert.deepEqual(
+    job.actions.map(a => a.status),
+    ['applied', 'rejected', 'applied']
+  )
+})
+
+test('检索重写按对象替换旧稿，同名角色与同章追加不双写，独立对象照常保留', async () => {
+  const character = (name, notes) => ({ type: 'addCharacter', text: { name, notes } })
+  const { received, disk, job } = await runActionChat(
+    [
+      [
+        { type: 'fetchPage', text: 'http://127.0.0.1:9/page' },
+        character('甲', '旧资料'),
+        character('乙', '独立资料'),
+        { type: 'title', text: '旧书名' },
+        append,
+        { ...append, text: '旧的第二条' },
+        { ...append, chapter: 2 }
+      ],
+      [
+        { type: 'title', text: '新书名' },
+        { type: 'addCharacter', name: '甲', notes: '新资料' },
+        { ...append, text: '修订追加。' }
+      ]
+    ],
+    { useWeb: true }
+  )
+  assert.equal(received.length, 2)
+  assert.match(received[1], /联网检索结果/)
+  assert.deepEqual(Object.fromEntries(disk.characters.map(c => [c.name, c.notes])), { 甲: '新资料', 乙: '独立资料' })
+  assert.equal(disk.title, '新书名')
+  assert.deepEqual(
+    disk.chapters.map(c => c.content),
+    ['第一段。\n\n第二段。\n\n第三段。\n\n修订追加。', append.text]
+  )
+  assert.equal(job.actions.length, 5)
+  assert.ok(job.actions.every(a => a.status === 'applied'))
+})
+
+test('检索重写保留同章位置明确的独立单段改稿', async () => {
+  const edit = (start, replacement) => ({ type: 'editParagraph', chapter: 1, start, replacement })
+  const { disk, job } = await runActionChat(
+    [
+      [{ type: 'fetchPage', text: 'http://127.0.0.1:9/page' }, edit(1, '旧稿。'), edit(2, '独立改稿。')],
+      [{ type: 'editParagraph', chapter: 1, text: { start: 1, count: 1, replacement: '新稿。' } }]
+    ],
+    { useWeb: true }
+  )
+  assert.equal(disk.chapters[0].content, '新稿。\n\n独立改稿。\n\n第三段。')
+  assert.equal(job.actions.length, 2)
+})
+
+test('同类纠错绑定角色名及段落范围，不能换角色或把单段改写扩大到章末', async () => {
+  const update = { type: 'updateCharacter', name: '甲', notes: '原委托' }
+  const edit = { type: 'editParagraph', chapter: 1, start: 1, count: 0, replacement: '' }
+  const { disk } = await runActionChat([
+    [update, ...['甲', '乙'].map(name => ({ type: 'addCharacter', name, notes: '原设定' })), edit],
+    [
+      { ...update, name: '乙' },
+      update,
+      { ...edit, text: { start: 1, count: 0, replacement: '越界整章' } },
+      { ...edit, text: { start: 1, count: 1, replacement: '只改第一段。' } }
+    ]
+  ])
+  assert.deepEqual(Object.fromEntries(disk.characters.map(c => [c.name, c.notes])), { 甲: '原委托', 乙: '原设定' })
+  assert.equal(disk.chapters[0].content, '只改第一段。\n\n第二段。\n\n第三段。')
+})
+
+test('素材库单项写盘失败，后续成功的追加不会夹带失败项', async t => {
+  const shelfFile = path.join(tmpData, 'shelf.json')
+  const material = title => ({ type: 'addMaterial', text: { title, content: title } })
+  const { job, received } = await runActionChat([[material('失败项'), material('成功项')]], {
+    prepare() {
+      fs.writeFileSync(shelfFile, JSON.stringify({ items: [] }))
+      const rename = fs.renameSync
+      let injected = false
+      t.mock.method(fs, 'renameSync', (from, to) => {
+        if (!injected && to === shelfFile) {
+          injected = true
+          throw new Error('模拟素材写入失败')
+        }
+        return rename(from, to)
+      })
+    }
+  })
+  assert.equal(received.length, 1)
+  assert.deepEqual(
+    job.actions.map(a => a.status),
+    ['failed', 'applied']
+  )
+  assert.deepEqual(
+    JSON.parse(fs.readFileSync(shelfFile, 'utf8')).items.map(m => m.title),
+    ['成功项']
+  )
+})
+
+test('回收成功或失败的回执写回实际会话位置', async () => {
+  const rounds = [[{ type: 'deleteNovel' }]]
+  const done = await runActionChat(rounds, { allowDangerous: true })
+  assert.equal(done.recycled, true)
+  assert.equal(done.last.actions[0].status, 'applied')
+  const failed = await runActionChat(rounds, {
+    allowDangerous: true,
+    prepare(file) {
+      fs.writeFileSync(path.join(tmpData, 'recycle', path.basename(file, '.json')), '占住回收目录')
+    }
+  })
+  assert.equal(failed.recycled, false)
+  assert.equal(failed.last.actions[0].status, 'failed')
+  assert.match(failed.last.actions[0].reason, /回收未完成/)
+})
+
+for (const onRepair of [false, true]) {
+  test(`${onRepair ? '修正' : '首'}轮写盘失败仅撤回书稿成功回执`, async t => {
+    const material = { type: 'addMaterial', text: { title: `独立素材-${onRepair}`, content: '已经存入' } }
+    const task = { type: 'inspire' }
+    const rounds = onRepair
+      ? [
+          [material, task, badInsert],
+          [material, task, fixedInsert]
+        ]
+      : [[material, task, append]]
+    const { job, disk, received, childRequests } = await runActionChat(rounds, {
+      prepare(file) {
+        const rename = fs.promises.rename
+        t.mock.method(fs.promises, 'rename', (from, to) => {
+          if (to === file) throw new Error('模拟书稿原子写失败')
+          return rename(from, to)
+        })
+      }
+    })
+    assert.equal(received.length, rounds.length)
+    assert.equal(childRequests, 1)
+    assert.equal(disk.chapters[0].content, '第一段。\n\n第二段。\n\n第三段。')
+    assert.deepEqual(
+      job.actions.map(a => a.status),
+      onRepair ? ['applied', 'started', 'rejected', 'failed'] : ['applied', 'started', 'failed']
+    )
+    assert.match(job.actions.at(-1).reason, /书稿未保存/)
+    assert.equal(job.actions.at(-1).before, '')
+    const shelf = JSON.parse(fs.readFileSync(path.join(tmpData, 'shelf.json'), 'utf8'))
+    assert.equal(shelf.items.filter(m => m.title === material.text.title).length, 1)
+  })
+}
 
 test('停笔：半截回复剥离动作块后落库，聊天记录不留裸 JSON', { timeout: 40000 }, async () => {
   // 假中转站：流式吐出正文 + 一段完整的 ```json 动作块，随后挂住连接（回合未结束），
@@ -548,6 +758,7 @@ test('停笔于检索轮：保存的是作者最后看到的第二轮正文，�
       await post('/api/chat', {
         novelId: novel.id,
         message: '查一下资料再回答',
+        useWeb: true,
         modelId: model.id,
         applyActions: true
       })

@@ -111,7 +111,10 @@ test('正文中心工作台：手写与恢复失败保护', async t => {
         assert.equal((await request('/api/novels/' + novel.id)).data.chapters[0].content, '原稿'.repeat(50))
         const accept = '/api/jobs/' + job.id + '/proposals/' + job.proposals[0].id + '/accept'
         assert.equal((await request(accept, 'POST', {})).status, 200)
-        assert.equal((await request('/api/novels/' + novel.id)).data.chapters[0].content, job.proposals[0].content)
+        const adopted = (await request('/api/novels/' + novel.id)).data.chapters[0]
+        assert.equal(adopted.content, job.proposals[0].content)
+        assert.equal(adopted.context.source, 'generated')
+        assert.ok(!adopted.context.voiceEvidence, '通过审核不等于作者亲写')
         assert.ok(fs.existsSync(store.historyFile(novel.id)))
         const second = await generate()
         await request(url, 'PUT', { content: '作者新改动' })

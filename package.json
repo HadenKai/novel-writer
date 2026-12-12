@@ -1,6 +1,6 @@
 {
   "name": "novel-writer",
-  "version": "0.1.0",
+  "version": "0.1.1",
   "private": true,
   "description": "小说工坊 · 本地 AI 小说创作桌面应用（设定 / 大纲 / 生成 / 精修 / 成书）",
   "author": "小说工坊",
@@ -69,6 +69,7 @@
       "package.json"
     ],
     "win": {
+      "icon": "public/bookplate.ico",
       "target": [
         {
           "target": "nsis",

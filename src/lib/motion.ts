@@ -20,12 +20,16 @@ export type MotionTier = 'full' | 'lite'
 export const MOTION_TIER_EVENT = 'writer-motion-tier'
 
 /** 系统是否要求减少动态效果 */
-export function prefersReducedMotion(): boolean {
+function reducedMotionQuery(): MediaQueryList | undefined {
   try {
-    return window.matchMedia('(prefers-reduced-motion: reduce)').matches
+    return window.matchMedia('(prefers-reduced-motion: reduce)')
   } catch {
-    return false
+    return undefined
   }
+}
+
+export function prefersReducedMotion(): boolean {
+  return reducedMotionQuery()?.matches ?? false
 }
 
 // 起步档位：核心数或内存明显偏低的机器直接用 lite，其余先用 full、按实测再降
@@ -58,43 +62,73 @@ function noteCapture(ms: number) {
 }
 
 type Transition = ReturnType<Document['startViewTransition']>
-let active: Transition | null = null
+let active: { skip: () => void } | null = null
+let latestRequest = 0
 
 /**
  * 用页面转场包住一次状态更新（通常是路由跳转）。
  * full 档：View Transitions + flushSync；lite 档或不支持：直接更新，进场动画交给 CSS。
  */
 export function withViewTransition(update: () => void): void {
-  if (tier !== 'full' || prefersReducedMotion() || typeof document.startViewTransition !== 'function') {
-    update()
-    return
-  }
-  // 上一段还没播完又点了：跳到终态直接切，不叠第二次截图
+  // skipTransition 不会取消排队的更新回调。所有新请求（包括直接切换）都让旧请求失效。
+  const request = ++latestRequest
   if (active) {
-    active.skipTransition()
+    try {
+      active.skip()
+    } finally {
+      update()
+    }
+    return
+  }
+  const media = reducedMotionQuery()
+  if (tier !== 'full' || media?.matches || typeof document.startViewTransition !== 'function') {
     update()
     return
   }
+
+  const t0 = performance.now()
+  let renderMs = 0
+  let applied = false
+  let transition: Transition
   try {
-    const t0 = performance.now()
-    let renderMs = 0
-    const transition = document.startViewTransition(() => {
+    transition = document.startViewTransition(() => {
+      if (request !== latestRequest || applied) return
+      applied = true
       const r0 = performance.now()
-      // 同步提交新页面：旧实现在这里等两帧，而转场期间 rAF 不触发，每次都白等 80ms
       flushSync(update)
       renderMs = performance.now() - r0
     })
-    active = transition
-    transition.ready.then(() => noteCapture(performance.now() - t0 - renderMs)).catch(() => {})
-    transition.finished
-      .catch(() => {})
-      .finally(() => {
-        if (active === transition) active = null
-      })
-  } catch {
-    active = null
-    update()
+  } catch (error) {
+    if (applied) throw error
+    if (request === latestRequest) {
+      applied = true
+      update()
+    }
+    return
   }
+
+  let skipped = false
+  const skip = () => {
+    if (skipped) return
+    skipped = true
+    transition.skipTransition()
+  }
+  active = { skip }
+  // 播放中切到「减少动态效果」只跳过动画；若没有新的导航，原更新仍须提交。
+  const onPreferenceChange = (event: MediaQueryListEvent) => {
+    if (event.matches) skip()
+  }
+  media?.addEventListener?.('change', onPreferenceChange)
+  transition.ready
+    .then(() => {
+      if (!skipped && request === latestRequest) noteCapture(performance.now() - t0 - renderMs)
+    })
+    .catch(() => {})
+  const finish = () => {
+    media?.removeEventListener?.('change', onPreferenceChange)
+    if (active?.skip === skip) active = null
+  }
+  transition.finished.then(finish, finish)
 }
 
 /**

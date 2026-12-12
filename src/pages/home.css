@@ -996,6 +996,172 @@
   opacity: 0.55;
 }
 
+/* 案头手稿以展开的书衣为中心，目录与日历留在外侧。 */
+.desk-masthead {
+  display: flex;
+  justify-content: space-between;
+  align-items: end;
+  flex-wrap: wrap;
+  gap: 12px;
+  padding: 32px 0 20px;
+}
+.desk-masthead h1 {
+  margin: 3px 0 0;
+  font: 600 clamp(26px, 3vw, 38px)/1.35 var(--font-display);
+}
+.desk-dateline,
+.desk-tally {
+  color: var(--text-dim);
+  margin: 0;
+  font-size: 13px;
+}
+.desk-tally strong {
+  color: var(--gold-text);
+  margin: 0 3px;
+  font: 600 21px var(--font-num);
+}
+.desk-tally small {
+  display: block;
+  text-align: right;
+  margin-top: 2px;
+}
+.home-page .home-feature {
+  isolation: isolate;
+  grid-template-columns: minmax(0, 1fr) clamp(86px, 11vw, 150px);
+  gap: clamp(14px, 3vw, 40px);
+  padding: clamp(20px, 3vw, 36px);
+  color: #322e26;
+  background: #eee5d2;
+  border: 1px solid #c2b397;
+  border-radius: 4px 12px 12px 4px;
+  box-shadow:
+    inset 6px 0 #b29d76,
+    inset 8px 0 #ded2b8;
+}
+.home-feature::before,
+.home-empty--welcome::before {
+  content: '';
+  position: absolute;
+  inset: 0;
+  pointer-events: none;
+  background: #53675d;
+  mask: url('../assets/ink-mountains.jpg') right bottom / auto 72% no-repeat luminance;
+  opacity: 0.34;
+}
+.home-feature-cover {
+  grid-column: 2;
+  grid-row: 1;
+  position: relative;
+  justify-self: center;
+}
+.home-page .home-feature-cover .home-cover {
+  width: clamp(80px, 10vw, 136px);
+  height: auto;
+  aspect-ratio: 3 / 4;
+  transform: rotate(3deg);
+  box-shadow: 3px 5px 12px #29231540;
+}
+.home-page .home-feature-body {
+  position: relative;
+  grid-column: 1;
+  grid-row: 1;
+  align-items: start;
+  gap: 9px;
+}
+.folio-label {
+  color: #80563f;
+  font-size: 12px;
+  letter-spacing: 0.15em;
+  border-bottom: 1px solid #af9673;
+  padding-bottom: 3px;
+}
+.home-feature-head {
+  max-width: 100%;
+  flex-wrap: wrap;
+}
+.home-page .home-feature-title {
+  color: #29281f;
+  font-size: clamp(26px, 2.8vw, 40px);
+  letter-spacing: 0.01em;
+}
+.home-feature-head .ink-pill {
+  color: #374e42;
+  background: #dde1d1;
+  border-color: #a1b0a0;
+}
+.home-feature-meta,
+.home-feature-words {
+  color: #5e5748;
+}
+.home-feature-progress {
+  width: 100%;
+}
+.home-feature-track {
+  background: #cfc3ab;
+}
+.home-page .home-feature-cta,
+.home-page .home-feature:hover .home-feature-cta {
+  margin-top: 4px;
+  min-height: 37px;
+  padding: 0 16px;
+  border: none;
+  border-radius: 5px;
+  background: #29473e;
+  color: #faf5e7;
+  font: 600 14px var(--font-ui);
+  letter-spacing: 0.04em;
+  box-shadow: none;
+}
+.home-page .home-empty--welcome {
+  isolation: isolate;
+  align-items: flex-start;
+  text-align: left;
+  padding: 35px;
+  color: #302c24;
+  background: #eee5d2;
+}
+.home-page .home-empty--welcome :is(h3, p, span) {
+  color: #453e32;
+}
+.home-page .home-empty--welcome .home-empty-art {
+  display: none;
+}
+.home-page .stats-card {
+  box-shadow: none;
+  border: none;
+  background: transparent;
+  padding: 8px 0 16px;
+}
+.home-page .home-rail {
+  padding-inline-start: 22px;
+  border-inline-start: 1px solid var(--line);
+}
+.home-page .stats-summary {
+  border-top: 1px solid var(--line);
+  padding-top: 18px;
+}
+.home-page .stats-summary .stats-art {
+  display: none;
+}
+@media (max-width: 1180px) {
+  .home-page .home-rail {
+    padding-inline-start: 0;
+    border-inline-start: none;
+  }
+}
+@media (max-width: 530px) {
+  .home-page .home-feature {
+    grid-template-columns: minmax(0, 1fr) 65px;
+    padding: 20px 14px 20px 19px;
+    gap: 8px;
+  }
+  .home-page .home-feature-cover .home-cover {
+    width: 60px;
+  }
+  .home-feature-words {
+    white-space: normal;
+  }
+}
 /* ---------- 响应式 ---------- */
 @media (max-width: 1180px) {
   .home-layout {

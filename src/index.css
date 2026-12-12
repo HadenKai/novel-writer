@@ -670,7 +670,7 @@ button:not(.btn):focus-visible {
 @keyframes toast-in {
   from {
     opacity: 0;
-    transform: translateY(-6px);
+    transform: translateY(8px);
   }
   to {
     opacity: 1;
@@ -679,14 +679,14 @@ button:not(.btn):focus-visible {
 }
 
 .toast-in {
-  animation: toast-in 0.3s var(--ease-jelly) backwards;
+  animation: toast-in 180ms cubic-bezier(0.2, 0.75, 0.25, 1) backwards;
 }
 
 /* 退场：淡出 + 轻微上移收缩。元素在动画结束时即被移除，forwards 不会长期保留 transform */
 @keyframes toast-out {
   to {
     opacity: 0;
-    transform: translateY(-6px) scale(0.96);
+    transform: translateY(-4px) scale(0.99);
   }
 }
 .toast-out {

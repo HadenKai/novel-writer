@@ -81,6 +81,7 @@ test('联网检索：动作触发检索、来源回喂、最终回答带引用',
         novelId: novel.id,
         message: '查一下珠海的历史沿革',
         modelId: model.id,
+        useWeb: true,
         applyActions: true
       })
     ).json()

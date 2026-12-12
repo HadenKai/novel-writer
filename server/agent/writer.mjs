@@ -25,7 +25,7 @@ function prevTail(novel, idx, chars = 700) {
   const prev = (novel.chapters || [])
     .filter(c => c.index < idx && c.content?.trim())
     .sort((a, b) => b.index - a.index)[0]
-  return prev ? `第 ${prev.index} 章结尾：\n${tailText(prev.content, chars)}` : '（本章是开篇，没有前文）'
+  return prev ? `第 ${prev.index} 章结尾：\n${tailText(prev.content, chars)}` : '（没有可供核对的前章结尾）'
 }
 
 function castText(novel) {
@@ -33,7 +33,12 @@ function castText(novel) {
   if (!all.length) return '（未设定人物）'
   return all
     .slice(0, 12)
-    .map(c => `- ${c.name}（${c.role || '角色'}）：${(c.personality || c.background || '').slice(0, 80) || '无描述'}`)
+    .map(c => {
+      const name = String(c.name).slice(0, 40)
+      const role = String(c.role || '角色').slice(0, 24)
+      const detail = String(c.personality || c.background || '').slice(0, 80)
+      return `- ${name}（${role}）：${detail || '无描述'}`
+    })
     .join('\n')
 }
 
@@ -89,26 +94,48 @@ export function chapterBriefMessages(novel, chapterIndex, opts = {}) {
   ]
 }
 
+function continuitySections(novel, idx, { linkContext = novel.linkContext !== false }) {
+  return [
+    section('人物', `【人物设定】\n${castText(novel)}`, { keep: true }),
+    section('前文', linkContext ? prevTail(novel, idx) : '（关联前文已关闭，只核对本章内部连续性）', { keep: true })
+  ]
+}
+
+// assemblePrompt 在极端预算下也会裁剪 keep 段。先确认整稿、证据和指令能同时放下，
+// 再让它用剩余空间容纳大纲。不能用缺了中段的正文做全章审校。
+function wholeDraftMessages(system, sections, limit) {
+  const userLimit = limit - system.length
+  const required = sections.filter(s => s.keep).map(s => s.text)
+  if (required.join('\n\n').length > userLimit) {
+    throw new Error('上下文预算不足以容纳完整初稿与必要材料，已跳过此阶段')
+  }
+  return [
+    { role: 'system', content: system },
+    { role: 'user', content: assemblePrompt(sections, { limit: userLimit }) }
+  ]
+}
+
 /** 第二阶段之后的审稿：只挑真正影响阅读的问题，避免模型为了凑数而重写 */
 export function chapterReviewMessages(novel, chapterIndex, draft, opts = {}) {
   const cur = outlineOf(novel, chapterIndex)
   const text = String(draft || '')
   const sections = [
-    section(
-      '任务',
-      `你是审稿编辑。审阅《${novel.title || '未命名'}》第 ${chapterIndex} 章的初稿，指出必须修改的问题。`
-    ),
-    section('本章大纲', cur ? `《${cur.title}》\n${cur.summary}` : '（无）', { keep: true }),
+    section('任务', `审阅《${novel.title || '未命名'}》第 ${chapterIndex} 章的初稿，指出必须修改的问题。`, {
+      keep: true
+    }),
+    section('本章大纲', cur ? `【本章大纲】《${cur.title}》\n${cur.summary}` : '（没有本章大纲）'),
+    ...continuitySections(novel, chapterIndex, opts),
     section(
       '写作约束',
-      `视角：${novel.pov === 'first' ? '第一人称' : '第三人称'}；目标字数约 ${novel.targetWords || 2000} 字；当前 ${countTextUnits(text)} 字。`
+      `视角：${novel.pov === 'first' ? '第一人称' : '第三人称'}；目标字数约 ${novel.targetWords || 2000} 字；当前 ${countTextUnits(text)} 字。`,
+      { keep: true }
     ),
-    section('初稿', text, { keep: true }),
+    section('初稿', `【初稿】\n${text}`, { keep: true }),
     section(
       '审查维度',
       `1. 大纲落实：本章大纲的关键事件是否都写了，有没有漏或写偏
 2. 人物一致：言行是否符合设定，有没有突然的性格漂移
-3. 连贯：与上一章的衔接、时间地点、道具与伤势是否自洽
+3. 连贯：核对时间地点、道具与伤势。仅在提供前章结尾时核对跨章衔接，缺少的证据不要推测
 4. 节奏：是否有大段解释、无效对话、重复描写
 5. AI 腔：动作后补解读、堆砌修饰、整齐排比、空泛抒情
 6. 篇幅：是否明显偏离目标字数（低于 85% 或高于 115%）`,
@@ -125,18 +152,20 @@ export function chapterReviewMessages(novel, chapterIndex, draft, opts = {}) {
       { keep: true }
     )
   ]
-  return [
-    { role: 'system', content: '你是严格但有建设性的小说审稿编辑。只输出 JSON。' },
-    {
-      role: 'user',
-      content: assemblePrompt(sections, { limit: opts.limit || Math.min(40000, Math.max(12000, text.length + 6000)) })
-    }
-  ]
+  return wholeDraftMessages(
+    '你是严格但有建设性的小说审稿编辑。只输出 JSON。',
+    sections,
+    opts.limit ?? Math.min(40000, Math.max(BRIEF_LIMIT, text.length + 6000))
+  )
 }
 
 /** 第三阶段：带着问题清单改稿。要求只改问题，不重写没问题的部分 */
 export function chapterFixMessages(novel, chapterIndex, draft, issues, opts = {}) {
   const cur = outlineOf(novel, chapterIndex)
+  const target = novel.targetWords || 2000
+  const lengthRule = (issues || []).some(it => it.type === '篇幅' && ['high', 'medium'].includes(it.severity))
+    ? `按篇幅意见扩写或压缩，从当前 ${countTextUnits(draft)} 字调整到目标约 ${target} 字（目标的 85%~115%）`
+    : '字数保持在原稿的 90%~110%'
   const list = (issues || [])
     .slice(0, 6)
     .map(
@@ -147,36 +176,37 @@ export function chapterFixMessages(novel, chapterIndex, draft, issues, opts = {}
   const sections = [
     section(
       '任务',
-      `按审稿意见修改《${novel.title || '未命名'}》第 ${chapterIndex} 章。只改被指出的问题，其余段落尽量保持原样。`
+      `按审稿意见修改《${novel.title || '未命名'}》第 ${chapterIndex} 章。只改被指出的问题，其余段落尽量保持原样。`,
+      { keep: true }
     ),
-    section('本章大纲', cur ? `《${cur.title}》\n${cur.summary}` : '（无）'),
-    section('审稿意见', list, { keep: true }),
-    section('原稿', draft, { keep: true }),
+    section('本章大纲', cur ? `【本章大纲】《${cur.title}》\n${cur.summary}` : '（没有本章大纲）'),
+    ...continuitySections(novel, chapterIndex, opts),
+    section('审稿意见', `【审稿意见】\n${list}`, { keep: true }),
+    section('原稿', `【原稿】\n${draft}`, { keep: true }),
     section(
       '要求',
       `1. 逐条落实上面的意见；没被指出的段落不要改写、不要调整顺序
 2. 不要新增人物、设定或支线；不要删掉大纲里的关键事件
-3. 保持原有视角与文风；字数保持在原稿的 90%~110%
+3. 保持原有视角与文风。${lengthRule}
 4. 直接输出修改后的完整正文，不要标题、序号、说明或修改清单`,
       { keep: true }
     )
   ]
-  return [
-    { role: 'system', content: '你是小说改稿编辑，能精准执行审稿意见而不破坏作者原有笔触。' },
-    {
-      role: 'user',
-      content: assemblePrompt(sections, {
-        limit: opts.limit || Math.min(60000, Math.max(12000, String(draft).length + 6000))
-      })
-    }
-  ]
+  return wholeDraftMessages(
+    '你是小说改稿编辑，能精准执行审稿意见而不破坏作者原有笔触。',
+    sections,
+    opts.limit ?? Math.min(60000, Math.max(BRIEF_LIMIT, String(draft).length + 6000))
+  )
 }
 
-/** 把审稿 JSON 收敛成「值得改的问题」；解析失败就当没意见，不让 Agent 卡死 */
+/** 区分「确实没有必改项」和「未取得可用报告」，后者交给调用方保留初稿。 */
 export function pickActionableIssues(report, { max = 5 } = {}) {
-  const issues = Array.isArray(report?.issues) ? report.issues : []
-  return issues
-    .filter(it => it && (it.severity === 'high' || it.severity === 'medium'))
-    .filter(it => String(it.fix || it.quote || '').trim())
-    .slice(0, max)
+  if (!Array.isArray(report?.issues)) throw new Error('审稿报告缺少有效的 issues 列表')
+  for (const it of report.issues) {
+    const advice = it?.fix || it?.quote
+    if (!['high', 'medium', 'low'].includes(it?.severity) || typeof advice !== 'string' || !advice.trim()) {
+      throw new Error('审稿意见缺少有效的严重程度或修改依据')
+    }
+  }
+  return report.issues.filter(it => it.severity === 'high' || it.severity === 'medium').slice(0, max)
 }

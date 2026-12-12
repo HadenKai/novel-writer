@@ -1,7 +1,9 @@
-import { useEffect, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
+import { useEffect, useId, useLayoutEffect, useRef, useState, type ReactNode } from 'react'
 import { useParams, Link } from 'react-router-dom'
 import { api, ApiError } from '../lib/api'
+import { copyText } from '../lib/clipboard'
 import { useNovel } from '../lib/hooks/useNovel'
+import { useChapterPreview } from '../lib/hooks/useChapterPreview'
 import { useJob } from '../lib/hooks/useJob'
 import { useModels } from '../lib/hooks/useModels'
 import ModelSelect from '../components/ModelSelect'
@@ -17,7 +19,8 @@ import {
   SparkIcon,
   StopIcon
 } from './writing-icons'
-import type { Chapter } from '../types'
+import './chapter-ai-drawer.css'
+import type { Chapter, RevisionProposal } from '../types'
 
 /** 写作页的 AI 面板：四种写作方式，产物一律先预览、由作者决定是否采用 */
 type AiMode = 'write' | 'continue' | 'polish' | 'revise'
@@ -40,6 +43,13 @@ const AI_STAGE_LABEL: Record<string, string> = {
   done: '完成'
 }
 
+function drawerShortcut(event: KeyboardEvent, open: boolean) {
+  if (event.defaultPrevented || event.isComposing || event.keyCode === 229 || event.altKey || event.shiftKey) return
+  if (event.ctrlKey || event.metaKey) {
+    if (event.key.toLowerCase() === 'j') return event.repeat ? 'handled' : open ? 'close' : 'open'
+  } else if (open && event.key === 'Escape') return 'close'
+}
+
 interface EditorProps {
   embedded?: boolean
   toolbarControls?: ReactNode
@@ -50,9 +60,11 @@ interface Draft {
   oid?: string
   expectedTitle?: string
   expectedContent?: string
+  aiBaseline?: string | null // null：已知纯手写；缺失：旧草稿，来源未知
 }
 interface EditingSession {
   base: Chapter | null
+  pendingAi?: { text: string } // 每次采用独立标识，即使候选文本相同
   title: string
   content: string
   key: string
@@ -68,7 +80,15 @@ interface EditingSession {
   composing: boolean
 }
 
-const hasChanges = (s: EditingSession) => !!s.base && (s.title.trim() !== s.base.title || s.content !== s.base.content)
+const hasChanges = (s: EditingSession) =>
+  !!s.base && (!!s.pendingAi || s.title.trim() !== s.base.title || s.content !== s.base.content)
+
+const matchesManuscript = (s: EditingSession, proposal: RevisionProposal) =>
+  !!s.base &&
+  !s.conflict &&
+  (proposal.oid ? proposal.oid === s.base.oid : proposal.index === s.base.index) &&
+  (s.title.trim() || s.base.title) === proposal.title &&
+  s.content === proposal.original
 
 /** 即便单独使用此页，换书/换章也创建独立会话，异步保存不会串章。 */
 export default function ChapterEditor(props: EditorProps) {
@@ -82,25 +102,24 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
   const [, render] = useState(0)
   const [serverVersion, setServerVersion] = useState<Chapter | null>(null)
   const [checking, setChecking] = useState(false)
-  // 稿面右上角「自动保存于 HH:mm:ss」：保存成功后由 writer-chapter-saved 事件驱动
   const [savedAt, setSavedAt] = useState<number | null>(null)
-  useEffect(() => {
-    const onSaved = () => setSavedAt(Date.now())
-    window.addEventListener('writer-chapter-saved', onSaved)
-    return () => window.removeEventListener('writer-chapter-saved', onSaved)
-  }, [])
 
   // ---- AI 写作面板 ----
   const models = useModels()
   const [aiOpen, setAiOpen] = useState(false)
+  const drawerId = useId()
+  const drawerRef = useRef<HTMLElement>(null)
+  const triggerRef = useRef<HTMLButtonElement>(null)
+  const returnFocusRef = useRef<HTMLElement | null>(null)
   const [aiMode, setAiMode] = useState<AiMode>('write')
   const [aiPrompt, setAiPrompt] = useState('')
   const [aiModel, setAiModel] = useState('')
   const [aiDeep, setAiDeep] = useState(true)
   const [aiError, setAiError] = useState('')
-  const { job: aiJob, running: aiRunning, startJob: startAiJob, stop: stopAiJob, setJob: setAiJob } = useJob()
+  const { job: aiJob, running: aiRunning, stop: stopAiJob, setJob: setAiJob } = useJob()
   const mountedRef = useRef(true)
-  // 启动期间（await save / startAiJob）aiRunning 还是 false，不加锁双击会起两个章节任务
+  const [aiStarting, setAiStarting] = useState(false)
+  // 启动期间（await save / startPreview）aiRunning 还是 false，不加锁双击会起两个章节任务
   const aiStartingRef = useRef(false)
   const textareaRef = useRef<HTMLTextAreaElement>(null)
   const sessionRef = useRef<EditingSession>({
@@ -144,12 +163,20 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
       const existing = localStorage.getItem(s.key)
       // 旧页面的在途保存不得覆盖快速重开的新页面草稿。
       if (!claim && existing !== s.lastDraft) return
+      // 撤销到原稿时无需恢复；在途请求仍可能改变服务端基准，须等回执再清。
+      if (!hasChanges(s) && !s.saving && !s.blocked && !s.conflict) {
+        if (existing === s.lastDraft && existing !== null) localStorage.removeItem(s.key)
+        s.lastDraft = null
+        s.cacheFailed = false
+        return
+      }
       const value = JSON.stringify({
         title: s.title,
         content: s.content,
         oid: s.base.oid,
         expectedTitle: s.base.title,
         expectedContent: s.base.content,
+        aiBaseline: s.pendingAi?.text ?? null,
         at: Date.now(),
         owner: s.owner
       })
@@ -187,15 +214,19 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
         const base: Chapter = s.base!
         const title = s.title
         const content = s.content
+        const pendingAi = s.pendingAi
         const submittedTitle = title.trim() || base.title || `第 ${base.index} 章`
         persistDraft()
         const result = (await api.updateChapter(id, base.index, {
           title: submittedTitle,
           content,
+          ...(pendingAi && { aiBaseline: pendingAi.text }),
           oid: base.oid,
           expectedContent: base.content,
           expectedTitle: base.title
         })) as { ok: boolean; chapter?: Chapter }
+        if (!result.ok) throw new Error('服务端未确认保存，请重试。')
+        if (s.pendingAi === pendingAi) s.pendingAi = undefined
         // 以本次 PUT 的准确快照推进乐观锁，不用额外 GET 把并发更新误认作已保存基准。
         s.base = result.chapter || {
           ...base,
@@ -217,6 +248,7 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
         } catch {
           s.cacheFailed = true
         }
+        if (mountedRef.current) setSavedAt(Date.now())
         window.dispatchEvent(new Event('writer-chapter-saved'))
         refresh()
         // IME 组合输入尚未完成时等待下一轮防抖，不把半个拼音作为保存快照。
@@ -262,6 +294,10 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
         if (draft.title.trim() !== chapter.title || draft.content !== chapter.content) {
           s.title = draft.title
           s.content = draft.content
+          // 旧草稿不能证明是手写：仅从恢复时的正文起算后续手改。
+          if (draft.aiBaseline !== null) {
+            s.pendingAi = { text: typeof draft.aiBaseline === 'string' ? draft.aiBaseline : draft.content }
+          }
           s.recovered = true
           s.blocked = true
           s.notice = '已恢复本地草稿。请检查内容，再确认保存。'
@@ -303,11 +339,6 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
       if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 's') {
         event.preventDefault()
         if (!event.isComposing) void saveRef.current()
-      } else if ((event.ctrlKey || event.metaKey) && event.key.toLowerCase() === 'j') {
-        // 与「AI 写作」按钮同一入口：写作时不离开键盘也能唤起
-        event.preventDefault()
-        setAiError('')
-        setAiOpen(true)
       }
     }
     window.addEventListener('beforeunload', warn)
@@ -324,6 +355,14 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
   }, [])
 
   const hasChapter = !!session.base
+  const {
+    warning: previewWarning,
+    recovering,
+    recoveryError,
+    retry,
+    startPreview
+  } = useChapterPreview(session.key, id, session.base, aiJob, setAiJob)
+  const aiBusy = aiRunning || aiStarting || recovering || !!recoveryError
   useLayoutEffect(() => {
     const node = textareaRef.current
     if (!node) return
@@ -367,19 +406,50 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
     refresh()
   }
   // ---- AI 写作：产物只进预览，作者点「采用」才落到正文 ----
-  const aiProposal = (() => {
-    const list = aiJob?.proposals || []
-    const base = sessionRef.current.base
-    return list.find(p => (base ? p.index === base.index : true))?.content || ''
-  })()
-  const aiText = aiProposal || aiJob?.stream || ''
+  const aiProposal = aiJob?.proposals?.find(p =>
+    p.oid ? p.oid === session.base?.oid : p.index === session.base?.index
+  )
+  const proposalStale = !!aiProposal && !matchesManuscript(session, aiProposal)
+  const aiText = aiProposal?.content || aiJob?.stream || ''
   const aiWords = aiText.replace(/\s/g, '').length
 
-  const openAi = () => {
-    setAiError('')
+  const openAi = (from: HTMLElement | null) => {
+    returnFocusRef.current = from
     setAiOpen(true)
   }
-  const closeAi = () => {
+  useLayoutEffect(() => {
+    const drawer = drawerRef.current
+    if (!drawer) return
+    drawer.inert = !aiOpen
+    if (aiOpen) drawer.focus({ preventScroll: true })
+    else if (returnFocusRef.current) {
+      const from = returnFocusRef.current
+      const target = from.isConnected && from !== document.body ? from : triggerRef.current
+      target?.focus({ preventScroll: true })
+      returnFocusRef.current = null
+    }
+  }, [aiOpen, hasChapter])
+
+  useEffect(() => {
+    if (!hasChapter) return
+    const onDrawerKey = (event: KeyboardEvent) => {
+      const action = drawerShortcut(event, aiOpen)
+      if (!action) return
+      const dialog =
+        event.target instanceof Element ? event.target.closest('[role="dialog"], [role="alertdialog"]') : null
+      if (dialog && dialog !== drawerRef.current) return
+      event.preventDefault()
+      event.stopPropagation()
+      if (action === 'open')
+        openAi(document.activeElement instanceof HTMLElement ? document.activeElement : triggerRef.current)
+      else if (action === 'close') setAiOpen(false)
+    }
+    // 在冒泡阶段处理：模型菜单优先消费 Esc，不再传给工作台的专注模式。
+    document.addEventListener('keydown', onDrawerKey)
+    return () => document.removeEventListener('keydown', onDrawerKey)
+  }, [aiOpen, hasChapter])
+
+  const discardAi = () => {
     if (aiRunning) void stopAiJob()
     setAiOpen(false)
     setAiJob(null)
@@ -387,7 +457,7 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
   const startAi = async () => {
     const s = sessionRef.current
     const target = s.base
-    if (!id || !target || aiRunning || aiStartingRef.current) return
+    if (!id || !target || aiBusy || aiStartingRef.current) return
     if (aiMode === 'revise' && !aiPrompt.trim()) {
       setAiError('请先写明要修改的问题。')
       return
@@ -397,6 +467,7 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
       return
     }
     aiStartingRef.current = true
+    setAiStarting(true)
     try {
       setAiError('')
       // 先落盘：AI 读到的是作品里的正文，不能是还没保存的编辑缓冲
@@ -407,9 +478,12 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
           return
         }
       }
-      setAiJob(null)
-      const r = await startAiJob(() =>
-        api.startChapterJob(id, target.index, {
+      if (!mountedRef.current || !s.base) return
+      const { index, oid, title, content } = s.base
+      await startPreview(aiMode, previewRequestId =>
+        api.startChapterJob(id, index, {
+          previewRequestId,
+          expectedChapter: { oid, title, content },
           kind: aiMode,
           extraPrompt: aiPrompt.trim(),
           modelId: aiModel || undefined,
@@ -419,17 +493,20 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
           agentDepth: 'full'
         })
       )
-      if (!r.ok) setAiError(r.error)
+    } catch (e) {
+      setAiError((e as Error).message)
     } finally {
+      setAiStarting(false)
       aiStartingRef.current = false
     }
   }
   const applyAi = () => {
     const s = sessionRef.current
-    const text = aiProposal || (aiJob?.status === 'done' ? aiJob.stream : '')
-    if (!text) return
+    if (!aiProposal?.content || aiJob?.status !== 'done' || !matchesManuscript(s, aiProposal)) return
+    const text = aiProposal.content
+    s.pendingAi = { text }
     s.content = text
-    s.notice = '已把 AI 稿件填入正文，请通读后保存。'
+    s.notice = '已采用 AI 稿件。'
     persistRef.current(true)
     setAiOpen(false)
     setAiJob(null)
@@ -549,10 +626,10 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
               <div className="editor-paper-meta">
                 <span>{words.toLocaleString()} 字</span>
                 <span>
-                  {savedAt
-                    ? `自动保存于 ${new Date(savedAt).toLocaleTimeString('zh-CN', { hour12: false })}`
-                    : dirty
-                      ? '尚未保存'
+                  {dirty
+                    ? '尚未保存'
+                    : savedAt
+                      ? `保存于 ${new Date(savedAt).toLocaleTimeString('zh-CN', { hour12: false })}`
                       : '已保存到作品'}
                 </span>
               </div>
@@ -600,211 +677,248 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
             />
           </article>
         </div>
-        {aiOpen && (
-          <section className="editor-ai" role="dialog" aria-label="AI 写作">
-            <header className="editor-ai-head">
-              <div>
-                <strong>
-                  <SparkIcon size={15} /> AI 写作
-                </strong>
-                <span>
-                  第 {chapter.index} 章{novel?.title ? ` · ${novel.title}` : ''}
-                </span>
-              </div>
-              <button className="writing-tool" onClick={closeAi} aria-label="关闭 AI 写作">
-                <CloseIcon />
-              </button>
-            </header>
+        <section
+          id={drawerId}
+          ref={drawerRef}
+          className="editor-ai"
+          role="dialog"
+          tabIndex={-1}
+          aria-label="AI 写作"
+          data-open={aiOpen}
+          aria-hidden={!aiOpen}
+        >
+          <header className="editor-ai-head">
+            <div>
+              <strong>
+                <SparkIcon size={15} /> AI 写作
+              </strong>
+              <span>
+                第 {chapter.index} 章{novel?.title ? ` · ${novel.title}` : ''}
+              </span>
+            </div>
+            <button
+              className="writing-tool"
+              onClick={() => setAiOpen(false)}
+              title="收起 AI 写作（Esc）"
+              aria-label="收起 AI 写作"
+            >
+              <CloseIcon />
+            </button>
+          </header>
 
-            <div className="editor-ai-bar">
-              <div className="editor-ai-modes" role="group" aria-label="写作方式">
-                {AI_MODES.map(m => (
-                  <button
-                    key={m.key}
-                    type="button"
-                    aria-pressed={aiMode === m.key}
-                    disabled={aiRunning}
-                    onClick={() => {
-                      setAiMode(m.key)
-                      setAiError('')
-                    }}
-                  >
-                    {m.icon}
-                    <span>{m.label}</span>
-                  </button>
-                ))}
-              </div>
-              <span className="editor-ai-model">
-                <span>模型</span>
+          <div className="editor-ai-bar">
+            <div className="editor-ai-modes" role="group" aria-label="写作方式">
+              {AI_MODES.map(m => (
+                <button
+                  key={m.key}
+                  type="button"
+                  aria-pressed={aiMode === m.key}
+                  disabled={aiBusy}
+                  onClick={() => {
+                    setAiMode(m.key)
+                    setAiError('')
+                  }}
+                >
+                  {m.icon}
+                  <span>{m.label}</span>
+                </button>
+              ))}
+            </div>
+            <span className="editor-ai-model">
+              <span>模型</span>
+              {aiOpen && (
                 <ModelSelect
                   variant="pill"
                   value={aiModel}
                   onChange={setAiModel}
-                  disabled={aiRunning}
+                  disabled={aiBusy}
                   models={models}
                   placeholder="本书默认"
                   fallbackId={novel?.modelId}
                 />
-              </span>
-            </div>
-
-            <p className="editor-ai-hint">{AI_MODES.find(m => m.key === aiMode)?.hint}</p>
-
-            <div className="editor-ai-input">
-              <label className="editor-sr-only" htmlFor="editor-ai-prompt">
-                补充要求
-              </label>
-              <textarea
-                id="editor-ai-prompt"
-                rows={3}
-                value={aiPrompt}
-                onChange={e => setAiPrompt(e.target.value)}
-                disabled={aiRunning}
-                placeholder={
-                  aiMode === 'revise'
-                    ? '写明要改的问题，例如：第三章之后主角不该再提那封信；结尾太仓促'
-                    : '请输入写作需求，例如：描写沈照夜的心理活动…'
-                }
-              />
-              <span className="editor-ai-input-count">{aiPrompt.length} 字</span>
-              {aiMode === 'write' && (
-                <label className="editor-ai-deep">
-                  <input
-                    type="checkbox"
-                    className="ink-check"
-                    checked={aiDeep}
-                    disabled={aiRunning}
-                    onChange={e => setAiDeep(e.target.checked)}
-                  />
-                  <span>
-                    深度写作：先拟场景节拍，再起草，最后自检并按意见修订
-                    <em>三次调用，慢一些；本地小模型也能靠这一步把结构稳住</em>
-                  </span>
-                </label>
               )}
-              <div className="editor-ai-actions">
-                <button
-                  className="writing-button writing-button-primary editor-ai-generate"
-                  disabled={aiRunning}
-                  onClick={() => void startAi()}
-                >
-                  <SparkIcon size={15} /> {aiRunning ? '写作中…' : '生成内容'}
-                </button>
-                {aiRunning && (
-                  <button className="writing-tool" onClick={() => void stopAiJob()}>
-                    <StopIcon /> 停笔
-                  </button>
-                )}
-              </div>
-            </div>
+            </span>
+          </div>
 
-            {(aiRunning || aiJob) && (
-              <div className="editor-ai-status" role="status">
-                <span className="editor-ai-stage" data-stage={aiJob?.stage || 'draft'}>
-                  {AI_STAGE_LABEL[aiJob?.stage || ''] || '准备中'}
+          <p className="editor-ai-hint">{AI_MODES.find(m => m.key === aiMode)?.hint}</p>
+
+          <div className="editor-ai-input">
+            <label className="editor-sr-only" htmlFor="editor-ai-prompt">
+              补充要求
+            </label>
+            <textarea
+              id="editor-ai-prompt"
+              rows={3}
+              value={aiPrompt}
+              onChange={e => setAiPrompt(e.target.value)}
+              disabled={aiBusy}
+              placeholder={
+                aiMode === 'revise'
+                  ? '写明要改的问题，例如：第三章之后主角不该再提那封信；结尾太仓促'
+                  : '请输入写作需求，例如：描写沈照夜的心理活动…'
+              }
+            />
+            <span className="editor-ai-input-count">{aiPrompt.length} 字</span>
+            {aiMode === 'write' && (
+              <label className="editor-ai-deep">
+                <input
+                  type="checkbox"
+                  className="ink-check"
+                  checked={aiDeep}
+                  disabled={aiBusy}
+                  onChange={e => setAiDeep(e.target.checked)}
+                />
+                <span>
+                  深度写作：先拟场景节拍，再起草，最后自检并按意见修订
+                  <em>三次调用，慢一些；本地小模型也能靠这一步把结构稳住</em>
                 </span>
-                {aiJob?.stageNote && <span>{aiJob.stageNote}</span>}
-                {aiJob?.brief?.beats?.length ? <span>· {aiJob.brief.beats.length} 个节拍</span> : null}
-                {/* 修订过就不再重复报「N 条意见」——stageNote 已经说清楚了 */}
-                {!aiJob?.revised && aiJob?.review?.issues?.length ? (
-                  <span>· 自检 {aiJob.review.issues.length} 条</span>
-                ) : null}
-              </div>
+              </label>
             )}
-
-            {aiError && (
-              <p className="editor-ai-error" role="alert">
-                {aiError}
-              </p>
-            )}
-            {aiJob?.error && (
-              <p className="editor-ai-error" role="alert">
-                {aiJob.error}
-              </p>
-            )}
-            {aiJob?.truncated && (
-              <p className="editor-ai-error" role="alert">
-                模型输出达到上限被截断，稿件可能不完整；可减小每章目标字数，或换输出上限更大的模型。
-              </p>
-            )}
-
-            {(aiJob?.brief?.beats?.length || aiJob?.review?.issues?.length) && (
-              <details className="editor-ai-notes">
-                <summary>查看写作方案与自检意见</summary>
-                {aiJob?.brief?.beats?.length ? (
-                  <ol>
-                    {aiJob.brief.beats.map((b, i) => (
-                      <li key={i}>
-                        <strong>{b.label || `节拍 ${i + 1}`}</strong>
-                        {b.event}
-                        {b.purpose ? <em>（{b.purpose}）</em> : null}
-                      </li>
-                    ))}
-                  </ol>
-                ) : null}
-                {aiJob?.review?.issues?.length ? (
-                  <ul>
-                    {aiJob.review.issues.map((it, i) => (
-                      <li key={i}>
-                        <strong>{it.type || '问题'}</strong>
-                        {it.fix}
-                        {it.quote ? <em>「{it.quote}」</em> : null}
-                      </li>
-                    ))}
-                  </ul>
-                ) : null}
-              </details>
-            )}
-
-            <div className="editor-ai-result-title">推荐结果</div>
-            <div className="editor-ai-preview" aria-live="polite">
-              {aiText ? (
-                <pre>{aiText}</pre>
-              ) : (
-                <p className="editor-ai-empty">
-                  {aiRunning ? '等待模型落笔…' : '选好方式与模型，点「生成内容」；生成过程中可以随时停笔。'}
-                </p>
+            <div className="editor-ai-actions">
+              <button
+                className="writing-button writing-button-primary editor-ai-generate"
+                disabled={aiBusy}
+                onClick={() => void startAi()}
+              >
+                <SparkIcon size={15} />{' '}
+                {aiRunning ? '写作中…' : recovering ? '正在恢复…' : aiStarting ? '正在提交…' : '生成内容'}
+              </button>
+              {aiRunning && (
+                <button className="writing-tool" onClick={() => void stopAiJob()}>
+                  <StopIcon /> 停笔
+                </button>
               )}
             </div>
-            {aiText && (
-              <div className="editor-ai-result-actions">
-                <button
-                  className="writing-tool"
-                  onClick={() => {
-                    void navigator.clipboard
-                      ?.writeText(aiText)
-                      .then(() => toast.success('已复制候选稿。'))
-                      .catch(() => toast.error('复制失败，请在候选稿中手动选择文字复制。'))
-                  }}
-                >
-                  <CopyIcon /> 复制
-                </button>
-                <button
-                  className="writing-tool"
-                  disabled={!aiProposal || aiRunning}
-                  onClick={applyAi}
-                  title="把候选稿填入正文，保存前可再修改"
-                >
-                  替换到正文
-                </button>
-                <button className="writing-tool" onClick={closeAi}>
-                  放弃
-                </button>
-              </div>
-            )}
+          </div>
 
-            <footer className="editor-ai-foot">
-              <span>
-                {aiWords.toLocaleString()} 字{aiWords ? ` · 原稿 ${words.toLocaleString()} 字` : ''}
+          {(aiRunning || aiJob) && (
+            <div className="editor-ai-status" role="status">
+              <span className="editor-ai-stage" data-stage={aiJob?.stage || 'draft'}>
+                {AI_STAGE_LABEL[aiJob?.stage || ''] || '准备中'}
               </span>
-              <div className="editor-ai-actions">
-                <button className="writing-tool" onClick={closeAi}>
-                  关闭
-                </button>
-              </div>
-            </footer>
-          </section>
-        )}
+              {aiJob?.cachedTokens !== undefined && <span>最近一次正文请求缓存命中 {aiJob.cachedTokens} tokens</span>}
+              {aiJob?.stageNote && <span>{aiJob.stageNote}</span>}
+              {aiJob?.brief?.beats?.length ? <span>· {aiJob.brief.beats.length} 个节拍</span> : null}
+              {/* 修订过就不再重复报「N 条意见」——stageNote 已经说清楚了 */}
+              {!aiJob?.revised && aiJob?.review?.issues?.length ? (
+                <span>· 自检 {aiJob.review.issues.length} 条</span>
+              ) : null}
+            </div>
+          )}
+
+          {recoveryError && (
+            <p className="editor-ai-error" role="alert">
+              {recoveryError}{' '}
+              <button type="button" className="writing-tool" onClick={retry}>
+                重新连接
+              </button>
+            </p>
+          )}
+          {previewWarning && (
+            <p className="editor-ai-error" role="alert">
+              {previewWarning}
+            </p>
+          )}
+          {aiError && (
+            <p className="editor-ai-error" role="alert">
+              {aiError}
+            </p>
+          )}
+          {aiJob?.error && (
+            <p className="editor-ai-error" role="alert">
+              {aiJob.error}
+            </p>
+          )}
+          {aiJob?.truncated && (
+            <p className="editor-ai-error" role="alert">
+              模型输出达到上限被截断，稿件可能不完整；可减小每章目标字数，或换输出上限更大的模型。
+            </p>
+          )}
+
+          {(aiJob?.brief?.beats?.length || aiJob?.review?.issues?.length) && (
+            <details className="editor-ai-notes">
+              <summary>查看写作方案与自检意见</summary>
+              {aiJob?.brief?.beats?.length ? (
+                <ol>
+                  {aiJob.brief.beats.map((b, i) => (
+                    <li key={i}>
+                      <strong>{b.label || `节拍 ${i + 1}`}</strong>
+                      {b.event}
+                      {b.purpose ? <em>（{b.purpose}）</em> : null}
+                    </li>
+                  ))}
+                </ol>
+              ) : null}
+              {aiJob?.review?.issues?.length ? (
+                <ul>
+                  {aiJob.review.issues.map((it, i) => (
+                    <li key={i}>
+                      <strong>{it.type || '问题'}</strong>
+                      {it.fix}
+                      {it.quote ? <em>「{it.quote}」</em> : null}
+                    </li>
+                  ))}
+                </ul>
+              ) : null}
+            </details>
+          )}
+
+          <div className="editor-ai-result-title">推荐结果</div>
+          <div className="editor-ai-preview" aria-live="polite">
+            {aiText ? (
+              <pre>{aiText}</pre>
+            ) : (
+              <p className="editor-ai-empty">
+                {aiRunning ? '等待模型落笔…' : '选好方式与模型，点「生成内容」；生成过程中可以随时停笔。'}
+              </p>
+            )}
+          </div>
+          {proposalStale && (
+            <p className="editor-ai-error" role="status">
+              原稿已变动。这份候选仍可复制，也可以按当前正文重新生成。
+            </p>
+          )}
+          {aiText && (
+            <div className="editor-ai-result-actions">
+              <button
+                className="writing-tool"
+                onClick={() => {
+                  void copyText(aiText)
+                    .then(() => toast.success('已复制候选稿。'))
+                    .catch(() => toast.error('复制失败，请在候选稿中手动选择文字复制。'))
+                }}
+              >
+                <CopyIcon /> 复制
+              </button>
+              <button
+                className="writing-tool"
+                disabled={aiBusy || !aiProposal?.content || aiJob?.status !== 'done' || proposalStale}
+                onClick={applyAi}
+                title="用候选稿替换当前正文并保存"
+              >
+                替换到正文
+              </button>
+              <button
+                className="writing-tool"
+                disabled={aiStarting || recovering || !!recoveryError}
+                onClick={discardAi}
+              >
+                放弃
+              </button>
+            </div>
+          )}
+
+          <footer className="editor-ai-foot">
+            <span>
+              {aiWords.toLocaleString()} 字{aiWords ? ` · 原稿 ${words.toLocaleString()} 字` : ''}
+            </span>
+            <div className="editor-ai-actions">
+              <button className="writing-tool" onClick={() => setAiOpen(false)}>
+                收起
+              </button>
+            </div>
+          </footer>
+        </section>
       </div>
       <header className="editor-toolbar">
         {toolbarControls || (
@@ -815,11 +929,15 @@ function ChapterDocument({ embedded = false, toolbarControls }: EditorProps) {
         <div className="editor-save-controls">
           <button
             className="writing-tool editor-ai-trigger"
-            onClick={openAi}
-            aria-keyshortcuts="Control+J"
-            title="让 AI 起草、续写或改写本章（Ctrl / ⌘ + J）"
+            ref={triggerRef}
+            onClick={event => (aiOpen ? setAiOpen(false) : openAi(event.currentTarget))}
+            aria-controls={drawerId}
+            aria-expanded={aiOpen}
+            aria-haspopup="dialog"
+            aria-keyshortcuts="Control+J Meta+J"
+            title={`${aiOpen ? '收起' : '展开'} AI 写作（Ctrl / ⌘ + J）`}
           >
-            <SparkIcon size={14} /> AI 写作
+            <SparkIcon size={14} /> {aiOpen ? '收起 AI 写作' : 'AI 写作'}
           </button>
           <span
             className="editor-save-status"

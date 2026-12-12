@@ -20,7 +20,13 @@ export default function Studio() {
     <div className="writing-studio">
       <div className="writing-content" data-tab={tab}>
         {tab === 'bible' || tab === 'outline' ? (
-          <Workspace pane={tab as WorkspacePane} sub={sub} onSub={k => nav(`/novel/${id}?tab=${tab}&sub=${k}`)} />
+          <Workspace
+            key={`${id}:${tab}`}
+            id={id}
+            pane={tab as WorkspacePane}
+            sub={sub}
+            onSub={k => nav(`/novel/${id}?tab=${tab}&sub=${k}`)}
+          />
         ) : tab === 'write' ? (
           <Manuscript key={id} />
         ) : tab === 'refine' ? (

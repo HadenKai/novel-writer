@@ -16,7 +16,6 @@ import type {
   ReplaceHit,
   ParsedSettings,
   AppPrefs,
-  ChatAction,
   ChatSession,
   ChatSessionMeta,
   ReferenceAnalysis,
@@ -306,6 +305,8 @@ export const api = {
 
   // 后台任务：总纲/大纲/正文的生成入口在「本书管家」与工作台动作里，这里只保留按章的续写/润色/修改/批量精修
   /** 整章生成（写作页 AI 面板）：previewOnly 时只产出候选稿，不覆盖正文 */
+  getPreviewReceipt: (novelId: string, requestId: string) =>
+    http<GenJob>(`/api/novels/${novelId}/preview-receipts/${encodeURIComponent(requestId)}`),
   startChapterJob: (
     novelId: string,
     chapterIndex: number,
@@ -317,6 +318,8 @@ export const api = {
       agent?: boolean
       agentDepth?: 'full' | 'draft'
       previewOnly?: boolean
+      previewRequestId?: string
+      expectedChapter?: { oid?: string; title: string; content: string }
     } = {}
   ) =>
     http<{ jobId: string }>('/api/generate/chapter', {
@@ -380,6 +383,10 @@ export const api = {
     http<{ ok: boolean; activeId: string; sessions: ChatSessionMeta[] }>(`/api/novels/${novelId}/chat/${sid}`, {
       method: 'DELETE'
     }),
+  getChatReceipt: (novelId: string, requestId: string) =>
+    http<{ jobId: string | null; sessionId: string }>(
+      `/api/novels/${novelId}/chat-receipts/${encodeURIComponent(requestId)}`
+    ),
   sendChat: (
     novelId: string,
     message: string,
@@ -387,19 +394,39 @@ export const api = {
     applyActions?: boolean,
     allowDangerous?: boolean,
     sessionId?: string,
-    attachments?: ChatAttachment[]
+    attachments?: ChatAttachment[],
+    options?: { requestId?: string; useWeb?: boolean; useKb?: boolean }
   ) =>
     http<{ jobId: string; sessionId: string }>('/api/chat', {
       method: 'POST',
-      body: JSON.stringify({ novelId, message, modelId, applyActions, allowDangerous, sessionId, attachments })
+      body: JSON.stringify({
+        novelId,
+        message,
+        modelId,
+        applyActions,
+        allowDangerous,
+        sessionId,
+        attachments,
+        ...options
+      })
     }),
-  undoChatAction: (novelId: string, action: ChatAction) =>
-    http<{ ok: boolean }>(`/api/novels/${novelId}/chat/undo`, { method: 'POST', body: JSON.stringify({ action }) }),
+  undoChatAction: (novelId: string, sessionId: string, actionId: string) =>
+    http<{ ok: boolean }>(`/api/novels/${novelId}/chat/undo`, {
+      method: 'POST',
+      body: JSON.stringify({ sessionId, actionId })
+    }),
   /** 兜底落库：把一条管家回复的正文写进章节（模型偶尔忘记输出动作块时的一键入口） */
-  persistChatToChapter: (novelId: string, chapter: number, text: string, mode: 'replace' | 'append' = 'replace') =>
+  persistChatToChapter: (
+    novelId: string,
+    chapter: number,
+    text: string,
+    mode: 'replace' | 'append',
+    expectedContent: string | null,
+    expectedOid?: string
+  ) =>
     http<{ ok: boolean; chapter: unknown }>(`/api/novels/${novelId}/chat/persist`, {
       method: 'POST',
-      body: JSON.stringify({ chapter, text, mode })
+      body: JSON.stringify({ chapter, text, mode, expectedContent, expectedOid })
     }),
   clearChat: (novelId: string) =>
     http<{ ok: boolean; activeId: string; sessions: ChatSessionMeta[] }>(`/api/novels/${novelId}/chat`, {
@@ -408,7 +435,14 @@ export const api = {
   updateChapter: (
     novelId: string,
     index: number,
-    data: { title?: string; content?: string; oid?: string; expectedContent?: string; expectedTitle?: string }
+    data: {
+      title?: string
+      content?: string
+      aiBaseline?: string
+      oid?: string
+      expectedContent?: string
+      expectedTitle?: string
+    }
   ) => http<{ ok: boolean }>(`/api/novels/${novelId}/chapters/${index}`, { method: 'PUT', body: JSON.stringify(data) }),
   deleteChapter: (novelId: string, index: number) =>
     http<{ ok: boolean }>(`/api/novels/${novelId}/chapters/${index}`, { method: 'DELETE' }),
@@ -431,8 +465,10 @@ export const api = {
    * 三十几次轮询下来约 100KB 重复流量）。这里带上已收到的字符数，服务端只回新增的
    * 那一截（见 server/app.mjs 的 jobDelta），调用方 append 即可。
    */
-  getJobDelta: (jobId: string, streamLen: number, reasoningLen: number) =>
-    http<JobDelta>(`/api/jobs/${jobId}?since=${streamLen},${reasoningLen}`),
+  getJobDelta: (jobId: string, streamLen: number, reasoningLen: number, revision?: number) =>
+    http<JobDelta>(
+      `/api/jobs/${jobId}?since=${streamLen},${reasoningLen}${revision === undefined ? '' : `&rev=${revision}`}`
+    ),
   stopJob: (jobId: string) => http<GenJob>(`/api/jobs/${jobId}/stop`, { method: 'POST' }),
   getNovelJob: (novelId: string) => http<GenJob | null>(`/api/novels/${novelId}/job`),
   getNovelJobs: (novelId: string) => http<GenJob[]>(`/api/novels/${novelId}/jobs`),

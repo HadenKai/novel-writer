@@ -20,6 +20,10 @@ interface ToastItem {
   tone: ToastTone
   text: string
   leaving?: boolean
+  timer?: number
+  remaining: number
+  started: number
+  holds: Set<'pointer' | 'focus'>
 }
 
 const DURATION: Record<ToastTone, number> = { success: 2400, info: 3200, error: 5000 }
@@ -36,24 +40,50 @@ function emit() {
 
 function remove(item: ToastItem) {
   // 先播退场动画再真正移除：直接 splice 会让提示「啪」地消失，缺一个收尾
-  if (item.leaving) return
+  if (item.leaving || !items.includes(item)) return
+  window.clearTimeout(item.timer)
   item.leaving = true
-  emit()
-  window.setTimeout(() => {
+  const finish = () => {
     const i = items.indexOf(item)
     if (i >= 0) {
       items.splice(i, 1)
       emit()
     }
-  }, EXIT_MS)
+  }
+  if (window.matchMedia('(prefers-reduced-motion: reduce)').matches) {
+    finish()
+    return
+  }
+  emit()
+  item.timer = window.setTimeout(finish, EXIT_MS)
+}
+
+function resume(item: ToastItem) {
+  if (item.leaving || item.holds.size) return
+  item.started = performance.now()
+  item.timer = window.setTimeout(() => remove(item), item.remaining)
+}
+
+function hold(item: ToastItem, reason: 'pointer' | 'focus', active: boolean) {
+  if (item.leaving || item.holds.has(reason) === active) return
+  if (active) {
+    if (!item.holds.size) {
+      window.clearTimeout(item.timer)
+      item.remaining = Math.max(0, item.remaining - (performance.now() - item.started))
+    }
+    item.holds.add(reason)
+  } else {
+    item.holds.delete(reason)
+    resume(item)
+  }
 }
 
 function push(text: string, tone: ToastTone) {
-  const item: ToastItem = { id: ++seq, tone, text }
+  const item: ToastItem = { id: ++seq, tone, text, remaining: DURATION[tone], started: 0, holds: new Set() }
   items.push(item)
-  if (items.length > MAX_VISIBLE) items.shift()
+  if (items.length > MAX_VISIBLE) window.clearTimeout(items.shift()?.timer)
   emit()
-  window.setTimeout(() => remove(item), DURATION[tone])
+  resume(item)
 }
 
 export function toast(text: string, tone: ToastTone = 'info') {
@@ -123,6 +153,10 @@ export function ToastHost() {
           type="button"
           title="点击关闭"
           onClick={() => remove(t)}
+          onPointerEnter={e => e.pointerType !== 'touch' && hold(t, 'pointer', true)}
+          onPointerLeave={() => hold(t, 'pointer', false)}
+          onFocus={() => hold(t, 'focus', true)}
+          onBlur={() => hold(t, 'focus', false)}
           className={`ink-toast ${t.leaving ? 'toast-out' : 'toast-in'}`}
           style={{ ['--toast-tone' as string]: TONE_COLOR[t.tone] }}
         >

@@ -1,10 +1,11 @@
-import { useCallback, useEffect, useRef, useState } from 'react'
+import { useCallback, useEffect, useLayoutEffect, useRef, useState, useSyncExternalStore } from 'react'
 import './planning.css'
-import { useNavigate, useParams } from 'react-router-dom'
+import { useNavigate } from 'react-router-dom'
 import { api } from '../lib/api'
 import { desktop } from '../lib/desktop'
 import { WORD_OPTIONS } from '../lib/constants'
 import { useNovel } from '../lib/hooks/useNovel'
+import { removeWorkspaceOutlineRow, workspaceDraft } from '../lib/workspaceDraft'
 import { useModels } from '../lib/hooks/useModels'
 import { setChatDraft, getChatDraft, getLastSession, setLastSession } from '../lib/chatDraft'
 import { PANE_TABS, WORKSPACE_TABS, type WorkspacePane, type WorkspaceTabKey } from './studio-tabs'
@@ -61,35 +62,34 @@ const ASSIST_KEY = 'plan-assist'
 
 /** 设定工作区：子页签状态改由 URL 驱动（`sub` 查询参数），组件内不再自持 tab state */
 export default function Workspace({
+  id,
   pane,
   sub,
   onSub
 }: {
+  id: string
   pane: WorkspacePane
   /** 当前子页签（来自 URL；非法值回落到该工作区的第一个页签） */
   sub: string | null
   onSub: (key: WorkspaceTabKey) => void
 }) {
-  const { id } = useParams()
   const navigate = useNavigate()
   const paneKeys = PANE_TABS[pane]
   const tab: WorkspaceTabKey = paneKeys.includes(sub as WorkspaceTabKey) ? (sub as WorkspaceTabKey) : paneKeys[0]
-  const [draft, setDraft] = useState<Novel | null>(null)
-  const draftRef = useRef<Novel | null>(null)
-  const baseRef = useRef<Novel | null>(null)
-  const savingPromiseRef = useRef<Promise<boolean> | null>(null)
-  const activeIdRef = useRef(id)
-  activeIdRef.current = id
-  const [saveError, setSaveError] = useState('')
+  const [book] = useState(() => workspaceDraft(id))
+  const [loadRevision] = useState(book.getRevision)
+  const {
+    draft,
+    dirty,
+    saving,
+    error: saveError,
+    saved: savedTip
+  } = useSyncExternalStore(book.subscribe, book.getSnapshot)
+  const mounted = useRef(false)
   const [presets, setPresets] = useState<Presets | null>(null)
   const [styleRec, setStyleRec] = useState<StyleRecommendation | null>(null)
   const [skills, setSkills] = useState<SkillPreset[]>([])
   const models = useModels()
-  const [dirty, setDirty] = useState(false)
-  // 记录大纲是否在本页面被编辑过；未编辑时保存其他设置不得提交旧的大纲快照
-  const outlineDirtyRef = useRef(false)
-  const [saving, setSaving] = useState(false)
-  const [savedTip, setSavedTip] = useState(false)
   const [showSmartImport, setShowSmartImport] = useState(false)
   const [editTarget, setEditTarget] = useState<EditTarget | null>(null)
   const [showPlotImport, setShowPlotImport] = useState(false)
@@ -112,16 +112,7 @@ export default function Workspace({
     }
   }
 
-  // 作品数据统一走 useNovel；加载成功后回填草稿并复位「有未保存修改」。
-  // 保存时仍需 novel 作为 diff 基线，因此这里取它的返回值。
-  const { novel, setNovel, loadError } = useNovel(id, n => {
-    const next = structuredClone(n)
-    baseRef.current = n
-    draftRef.current = next
-    setDraft(next)
-    outlineDirtyRef.current = false
-    setDirty(false)
-  })
+  const { loadError } = useNovel(id, n => book.load(n, loadRevision))
 
   useEffect(() => {
     if (loadError) alertDialog({ title: '加载作品失败', body: loadError, tone: 'error' })
@@ -167,101 +158,37 @@ export default function Workspace({
     }
   }, [recGenre, recTitle, recSynopsis])
 
-  const save = async (): Promise<boolean> => {
-    if (!id || activeIdRef.current !== id) return false
-    // 切页补存 / Ctrl+S 等待同一笔请求，失败不得被吞掉；成功后再检查新输入。
-    if (savingPromiseRef.current) {
-      if (!(await savingPromiseRef.current)) return false
-      return save()
-    }
-    const captured = draftRef.current
-    const baseline = baseRef.current
-    if (!captured || !baseline || captured.id !== id) return false
-    const base = baseline as unknown as Record<string, unknown>
-    const fields = captured as unknown as Record<string, unknown>
-    const payload: Record<string, unknown> = { id }
-    for (const k of Object.keys(fields)) {
-      if (k === 'chapters' || k === 'removedOids') continue
-      if (JSON.stringify(fields[k]) !== JSON.stringify(base[k])) payload[k] = fields[k]
-    }
-    const removed = captured.removedOids || []
-    if (removed.length) payload.removedOids = removed
-    // 未在本页编辑大纲时，绝不提交可能过期的大纲快照。
-    if (!outlineDirtyRef.current) delete payload.outline
-    if (Object.keys(payload).length === 1) return true
-
-    setSaving(true)
-    setSaveError('')
-    const promise = (async (): Promise<boolean> => {
-      try {
-        const n = await api.updateNovel(id, payload as unknown as Novel)
-        if (activeIdRef.current !== id || draftRef.current?.id !== id) return false
-        const latest = draftRef.current as unknown as Record<string, unknown>
-        const merged = structuredClone(n) as unknown as Record<string, unknown>
-        // 只回填自请求发出后未被再次编辑的字段，后续输入留在草稿里。
-        for (const k of Object.keys(latest)) {
-          if (k === 'removedOids') continue
-          if (JSON.stringify(latest[k]) !== JSON.stringify(fields[k])) merged[k] = latest[k]
-        }
-        const pendingRemoved = (draftRef.current.removedOids || []).filter(oid => !removed.includes(oid))
-        if (pendingRemoved.length) merged.removedOids = pendingRemoved
-        else delete merged.removedOids
-        const next = merged as unknown as Novel
-        const stillDirty = Object.keys(merged).some(
-          k =>
-            k !== 'chapters' &&
-            JSON.stringify(merged[k]) !== JSON.stringify((n as unknown as Record<string, unknown>)[k])
-        )
-        outlineDirtyRef.current =
-          JSON.stringify(next.outline) !== JSON.stringify(n.outline) || pendingRemoved.length > 0
-        baseRef.current = n
-        draftRef.current = next
-        dirtyRef.current = stillDirty
-        setNovel(n)
-        setDraft(next)
-        setDirty(stillDirty)
-        setSavedTip(!stillDirty)
-        if (n.warnings?.length) {
+  const save = useCallback(
+    () =>
+      book.save(async (bookId, patch) => {
+        const n = await api.updateNovel(bookId, patch as Novel)
+        if (mounted.current && n.id === bookId && n.warnings?.length) {
           void alertDialog({ title: '保存时发现以下问题', body: n.warnings.join('\n'), tone: 'warning' })
         }
-        return true
-      } catch (e) {
-        const message = (e as Error).message
-        setSaveError(message)
-        void alertDialog({ title: '保存失败，修改仍保留在当前页面', body: message, tone: 'error' })
-        return false
-      } finally {
-        savingPromiseRef.current = null
-        setSaving(false)
-      }
-    })()
-    savingPromiseRef.current = promise
-    return promise
-  }
+        return n
+      }),
+    [book]
+  )
 
-  const dirtyRef = useRef(dirty)
-  dirtyRef.current = dirty
-  const saveRef = useRef(save)
-  saveRef.current = save
-
-  // 切页签 / 切路由会整体卸载本组件：手上的设定草稿（书名/简介/人物/大纲编辑…）
-  // 不补存就静默丢了。与 Ctrl+S 同一条保存路径，只在确有修改时补一笔。
-  useEffect(() => {
+  // 清理绑定原书，而非下一次渲染的路由。失败草稿仍可在原书重试。
+  useLayoutEffect(() => {
+    mounted.current = true
     return () => {
-      if (dirtyRef.current) void saveRef.current()
+      mounted.current = false
+      if (book.getSnapshot().dirty) void save()
     }
-  }, [])
+  }, [book, save])
 
   useEffect(() => {
     const h = (e: KeyboardEvent) => {
       if ((e.ctrlKey || e.metaKey) && e.key.toLowerCase() === 's') {
         e.preventDefault()
-        if (dirtyRef.current) saveRef.current()
+        if (book.getSnapshot().dirty) void save()
       }
     }
     window.addEventListener('keydown', h)
     return () => window.removeEventListener('keydown', h)
-  }, [])
+  }, [book, save])
 
   /**
    * 列表项回调工厂：把「按 id / 下标」的处理器缓存成稳定引用。
@@ -299,20 +226,11 @@ export default function Workspace({
     []
   )
 
-  if (!draft || !novel) return <div className="p-10 text-[var(--text-dim)]">加载中……</div>
+  if (!draft) return <div className="p-10 text-[var(--text-dim)]">{loadError || '加载中……'}</div>
 
-  const applyPatch = (patch: Partial<Novel>) => {
-    const d = draftRef.current
-    if (!d) return
-    draftRef.current = { ...d, ...patch }
-    setDraft(draftRef.current)
-    dirtyRef.current = true
-    setDirty(true)
-    setSavedTip(false)
-    setSaveError('')
+  const update = (patch: Partial<Novel>) => {
+    if (mounted.current) book.patch(patch)
   }
-
-  const update = (patch: Partial<Novel>) => applyPatch(patch)
 
   /**
    * 依据「最新 draft」计算补丁。
@@ -320,8 +238,8 @@ export default function Workspace({
    * 多次 onChange 落到同一次渲染上时会互相覆盖，表现为输入框只能吃进第一个字符。
    */
   const updateWith = (fn: (d: Novel) => Partial<Novel>) => {
-    const d = draftRef.current
-    if (d) applyPatch(fn(d))
+    const d = book.getSnapshot().draft
+    if (d && mounted.current) update(fn(d))
   }
 
   const updateProtagonist = (patch: Partial<Character>) =>
@@ -370,7 +288,6 @@ export default function Workspace({
   }
 
   const updateOutline = (i: number, patch: Partial<ChapterOutline>) => {
-    outlineDirtyRef.current = true
     updateWith(d => ({ outline: (d.outline || []).map((o, k) => (k === i ? { ...o, ...patch } : o)) }))
   }
 
@@ -429,7 +346,6 @@ export default function Workspace({
   }
 
   const moveOutline = (i: number, dir: -1 | 1) => {
-    outlineDirtyRef.current = true
     return updateWith(d => {
       const j = i + dir
       if (j < 0 || j >= (d.outline?.length || 0)) return {}
@@ -454,15 +370,7 @@ export default function Workspace({
       danger: true
     })
     if (!ok) return
-    outlineDirtyRef.current = true
-    updateWith(d => {
-      const cur = d.outline?.[i]
-      if (!cur) return {}
-      return {
-        outline: d.outline.filter((_, k) => k !== i).map((x, k) => ({ ...x, index: k + 1 })),
-        removedOids: [...(d.removedOids || []), cur.oid]
-      }
-    })
+    updateWith(d => removeWorkspaceOutlineRow(d, o.oid))
   }
 
   const activeStyle = presets?.styles.find(s => s.id === draft.authorStyleId)
@@ -490,11 +398,14 @@ export default function Workspace({
   const askAssistant = async (question: string): Promise<string | void> => {
     if (!id) return '未找到当前作品。'
     if (!(await save())) return '设定没有保存成功，问题还在输入框里，请重试。'
+    if (!mounted.current) return
     const { sessions } = await api.listChatSessions(id)
+    if (!mounted.current) return
     const remembered = getLastSession(id)
     let sid = (sessions.find(s => s.id === remembered) || sessions[0])?.id
     if (!sid) {
       sid = (await api.createChatSession(id, '设定讨论')).session.id
+      if (!mounted.current) return
       setLastSession(id, sid)
     }
     const prev = getChatDraft(id, sid).input.trim()
@@ -505,7 +416,7 @@ export default function Workspace({
   const statusText = saving
     ? '正在保存… 可继续编辑'
     : saveError
-      ? '保存失败，修改未丢失，请重试'
+      ? `保存失败：${saveError}。草稿已保留，请重试`
       : savedTip
         ? '已保存'
         : dirty
@@ -536,7 +447,7 @@ export default function Workspace({
   )
   // 切子页签前先补存（与原行为一致：保存失败就留在当前页）
   const switchSub = async (key: WorkspaceTabKey) => {
-    if (await save()) onSub(key)
+    if ((await save()) && mounted.current) onSub(key)
   }
   const subTabs = WORKSPACE_TABS.filter(t => paneKeys.includes(t.key))
   const tabLabel = WORKSPACE_TABS.find(t => t.key === tab)?.label
@@ -825,7 +736,6 @@ export default function Workspace({
               onMove={moveOutline}
               onRemove={removeOutlineRow}
               onAdd={() => {
-                outlineDirtyRef.current = true
                 updateWith(d => ({
                   outline: [
                     ...(d.outline || []),
@@ -834,9 +744,10 @@ export default function Workspace({
                 }))
               }}
               onOpenChapter={async idx => {
-                if (!(await save())) return
-                const target = (draft.chapters || []).find(c => c.index === idx)
-                navigate('/novel/' + id + '/chapter/' + (target?.index || idx))
+                const oid = draft.outline.find(row => row.index === idx)?.oid
+                if (!oid || !(await save()) || !mounted.current) return
+                const row = book.getSnapshot().draft?.outline.find(item => item.oid === oid)
+                if (row) navigate('/novel/' + id + '/chapter/' + row.index)
               }}
             />
           </div>

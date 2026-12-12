@@ -194,13 +194,19 @@ export default function ModelSelect({
   const focusOnOpen = useRef(false)
 
   const groups = groupOfModels(models)
-  const current = models.find(m => m.id === value) || null
+  const findModel = (key: string) => {
+    const exact = models.find(m => m.id === key.trim())
+    if (exact) return exact
+    const matches = models.filter(m => m.name.trim() === key.trim())
+    return matches.length === 1 ? matches[0] : null
+  }
+  const current = value ? findModel(value) : null
   // 空值时后端按「默认模型 → 第一个」回落（server/models.mjs 的 resolveConn），思考强度就作用在它身上
-  const effective =
-    current ||
-    (value
-      ? null
-      : (fallbackId && models.find(m => m.id === fallbackId)) || models.find(m => m.isDefault) || models[0] || null)
+  const effective = value
+    ? current
+    : fallbackId
+      ? findModel(fallbackId)
+      : models.find(m => m.isDefault) || models[0] || null
   // 实际生效模型所在的站点：打开面板时先看它，子菜单的勾也打在它上面
   const currentKey = groups.find(g => g.models.some(m => m.id === effective?.id))?.key || ''
   const viewGroup = groups.find(g => g.key === viewKey) || groups.find(g => g.key === currentKey) || groups[0]
@@ -435,7 +441,8 @@ export default function ModelSelect({
   const fill = steps.length > 1 ? (levelIndex / (steps.length - 1)) * 100 : 0
   // 胶囊形态直接显示实际会用到的模型；表单里保留「使用默认模型」这类占位文案，语义更清楚
   const shown = variant === 'pill' ? effective : current
-  const triggerText = shown ? shown.name : (placeholder ?? '选择模型')
+  const triggerText =
+    !effective && (value || fallbackId) ? '模型失效，请重选' : shown ? shown.name : (placeholder ?? '选择模型')
 
   return (
     <>

@@ -6,7 +6,8 @@ import { fileURLToPath } from 'node:url'
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url))
 const DEV_URL_RE = /^https?:\/\/(127\.0\.0\.1|localhost):5173(?:\/|$)/i
-const isDev = DEV_URL_RE.test(process.env.ELECTRON_START_URL || '')
+const startUrl = process.env.ELECTRON_START_URL || ''
+const isDev = DEV_URL_RE.test(startUrl)
 
 // 后端与 Electron 主进程同进程运行：任何一处裸抛（定时器、流式回调、备份任务）
 // 都会带走整个应用。兜底只做两件事——记日志、提示一次，绝不吞掉退出。
@@ -52,10 +53,9 @@ else process.env.NOVEL_ACCESS_TOKEN = ACCESS_TOKEN
 let win = null
 let trustedOrigin = ''
 let downloadHandlerRegistered = false
-// 后端「停止全部任务」句柄：关窗时用它掐断仍在跑的生成任务
-let stopAllJobs = null
-// 后端「等待任务收尾落盘」句柄：quit 前给它一点宽限，别让半截正文来不及持久化
-let drainAllJobs = null
+let stopBackend = null
+let quitting = false
+let backendStopped = false
 
 // 注册一次全局下载处理：导出文件弹「另存为」，完成后提示可定位
 function registerDownloadHandler(sess) {
@@ -130,14 +130,14 @@ function persistWinState(w) {
 }
 
 async function createWindow() {
-  const { startServer, abortAllJobs, drainJobs } = await import('../server/app.mjs')
-  stopAllJobs = abortAllJobs
-  drainAllJobs = drainJobs
+  const { startServer, stopServer } = await import('../server/app.mjs')
+  stopBackend = stopServer
   // Vite 开发代理固定指向 3789，端口漂移会把请求发给错误服务；
   // 因此 Electron 开发模式也必须在端口被占用时直接报错。
   const port = await startServer(3789, { strictPort: true })
   const apiOrigin = `http://127.0.0.1:${port}`
-  trustedOrigin = isDev ? 'http://localhost:5173' : apiOrigin
+  const url = isDev ? startUrl : apiOrigin
+  trustedOrigin = new URL(url).origin
 
   const saved = loadWinState()
   win = new BrowserWindow({
@@ -203,7 +203,6 @@ async function createWindow() {
   // 只在窗口首次创建时注册一次，避免重复创建窗口后叠加多个监听、重复弹导出提示
   registerDownloadHandler(session.defaultSession)
 
-  const url = isDev ? process.env.ELECTRON_START_URL : apiOrigin
   await win.loadURL(url)
 
   // 外部链接用系统浏览器打开，仅放行 http/https，防止被诱导执行本地程序
@@ -274,28 +273,26 @@ app
     app.quit()
   })
 
-app.on('window-all-closed', async () => {
-  // 关窗即「停止写作」：把仍在跑的后台任务全部掐断，避免进程退出时
-  // 还挂着未完成的上游请求，也避免半截结果留在内存里没落盘。
-  if (stopAllJobs) {
-    try {
-      stopAllJobs('窗口已关闭，任务已停止')
-    } catch {
-      /* 关窗清理失败不阻塞退出 */
+app.on('window-all-closed', () => app.quit())
+
+// will-quit 在窗口确认关闭之后触发；不在可取消的关窗阶段提前停掉后端。
+app.on('will-quit', event => {
+  if (!stopBackend || backendStopped) return
+  event.preventDefault()
+  if (quitting) return
+  quitting = true
+  stopBackend().then(
+    () => {
+      backendStopped = true
+      app.quit()
+    },
+    error => {
+      dialog.showErrorBox('小说工坊关闭失败', String(error?.message || error))
+      app.exit(1)
     }
-  }
-  // abortAllJobs 只掐断上游请求，任务收尾里的「半截正文按草稿落盘」是异步的；
-  // 给它最多 1.5 秒宽限再 quit，否则关窗瞬间可能丢最后一段已生成正文。
-  if (drainAllJobs) {
-    try {
-      await drainAllJobs(1500)
-    } catch {
-      /* 宽限失败不阻塞退出 */
-    }
-  }
-  app.quit()
+  )
 })
 
 app.on('activate', () => {
-  if (!win) createWindow().catch(e => dialog.showErrorBox('启动失败', String(e?.message || e)))
+  if (!win && !quitting) createWindow().catch(e => dialog.showErrorBox('启动失败', String(e?.message || e)))
 })

@@ -9,7 +9,12 @@ import {
   normalizeGenre,
   resolveStyleId
 } from '../server/presets.mjs'
-import { chapterMessages, getNovelStyle, authorVoiceSection } from '../server/ai.mjs'
+import { chapterMessages, chatMessages, continueMessages, getNovelStyle, authorVoiceSection } from '../server/ai.mjs'
+import { evidenceAfterEdit, verifiedVoiceSamples } from '../server/author-voice.mjs'
+
+function handWritten(content, index = 1) {
+  return { index, title: '手写稿', content, status: 'done', context: { voiceEvidence: evidenceAfterEdit('', content) } }
+}
 
 const novel = (over = {}) => ({
   id: 't',
@@ -80,6 +85,56 @@ test('recommendStyles：无简介时回落分类代表作家', () => {
   assert.ok(GENRE_AUTHOR_MAP['军事'].includes(r.top))
 })
 
+test('写章、续写、管家：亲笔样本与剧情前文分开，不认旧版整章标记', () => {
+  const ai = '银河像一条璀璨的缎带横跨天幕。'
+  const human = '门没关严。楼下修伞的人已经收了摊。'
+  const text = `${ai}\n\n${human}`
+  const edited = { index: 1, content: text, status: 'done', context: { voiceEvidence: evidenceAfterEdit(ai, text) } }
+  const legacy = {
+    index: 2,
+    content: '这段旧稿的确切来源不可考。',
+    status: 'done',
+    context: { source: 'manual', manualEdits: 8 }
+  }
+  const n = novel({ authorStyleId: 'auto', chapters: [edited, legacy] })
+  const sample = verifiedVoiceSamples(n)
+  assert.ok(sample.includes('楼下修伞的人已经收了摊。'))
+  assert.ok(!sample.includes(ai) && !sample.includes(legacy.content))
+  for (const msgs of [chapterMessages(n, 3), continueMessages(n, 2), chatMessages(n, [])]) {
+    assert.ok(
+      msgs.some(m => m.content.includes(sample)),
+      '同一手改片段应送达三种写作入口'
+    )
+  }
+  const onlyAI = { ...n, chapters: [legacy, { ...legacy, index: 3, context: { source: 'generated' } }] }
+  assert.equal(verifiedVoiceSamples(onlyAI), '')
+  assert.equal(authorVoiceSection(onlyAI, 4), '')
+  const chat = chatMessages(onlyAI, [])[0].content
+  assert.ok(!chat.includes('【作者亲笔 · 文风对齐样本】'))
+  assert.ok(chat.includes('最近章节') && chat.includes('没有可核实的亲笔样本'))
+  assert.ok(chat.includes(getNovelStyle(onlyAI).prompt), '无亲笔证据，仍提供实际推荐技法')
+  assert.equal(verifiedVoiceSamples({ chapters: [{ ...edited, content: ai }] }), '', '被覆盖的句子不复用')
+  assert.equal(verifiedVoiceSamples({ chapters: [{ ...edited, status: 'draft' }] }), '')
+})
+
+test('小修、搬动原句和调整排版不产生笔性证据；亲手新增、重写、连续输入可以积累', () => {
+  const base = '屋外的煤灰顺着窗棂慢慢落下。\n\n旧报纸包着去年没舍得穿的皮鞋。'
+  const small = base.replace('煤灰', '炉灰')
+  assert.equal(evidenceAfterEdit(base, small), undefined)
+  assert.equal(evidenceAfterEdit('阿成今天坐早车。', '阿成明天坐早车。'), undefined, '短句换一个字也不算实质改写')
+  assert.equal(evidenceAfterEdit(base, base.split('\n\n').reverse().join('\r\n　')), undefined)
+  assert.equal(evidenceAfterEdit('', small, undefined, small), undefined)
+  const newText = '铅笔尖划破了信封，响了一声。'
+  const first = evidenceAfterEdit(base, base + '\n铅笔尖划破了')
+  const evidence = evidenceAfterEdit(base + '\n铅笔尖划破了', small + '\n' + newText, first)
+  const chapter = { index: 1, status: 'done', content: small + '\n' + newText, context: { voiceEvidence: evidence } }
+  const sample = verifiedVoiceSamples({ chapters: [chapter] })
+  assert.ok(
+    sample.includes(newText) && !sample.includes('煤灰') && !sample.includes('炉灰') && !sample.includes('旧报纸')
+  )
+  assert.equal(evidenceAfterEdit(chapter.content, base, evidence), undefined)
+})
+
 test('normalizeGenre：自由文本归一到 12 类', () => {
   assert.equal(normalizeGenre('玄幻奇幻'), '玄幻')
   assert.equal(normalizeGenre('都市言情'), '都市')
@@ -107,16 +162,7 @@ test('chapterMessages：自动把作者笔性与名家技法融合（无需手�
   // 第 1 章是作者亲笔，写第 2 章时应自动取样第 1 章并与名家融合
   const n = novel({
     authorStyleId: 'tudou',
-    chapters: [
-      {
-        index: 1,
-        title: '第一章',
-        content: '作者亲笔的独特句子，短句。很有个人风格。',
-        words: 20,
-        status: 'done',
-        oid: 'o1'
-      }
-    ]
+    chapters: [handWritten('作者亲笔的独特句子，短句。很有个人风格。')]
   })
   const msgs = chapterMessages(n, 2, {})
   const user = msgs.find(m => m.role === 'user').content
@@ -142,13 +188,11 @@ test('authorVoiceSection：无亲笔正文时返回空串（新书只套名家�
 test('authorVoiceSection：有亲笔时自动取样并带融合指令', () => {
   const n = novel({
     authorStyleId: 'gulong',
-    chapters: [
-      { index: 1, title: '第一章', content: '冷。刀更冷。作者的短句风格。', words: 12, status: 'done', oid: 'o1' }
-    ]
+    chapters: [handWritten('我把冻住的门闩往回拨了两下。')]
   })
   const t = authorVoiceSection(n, 2)
   assert.ok(t.includes('作者笔性样本'))
-  assert.ok(t.includes('冷。刀更冷。'))
+  assert.ok(t.includes('我把冻住的门闩往回拨了两下。'))
   assert.ok(t.includes('古龙'), '应引用所选名家')
   assert.ok(t.includes('融合'))
 })
@@ -156,7 +200,7 @@ test('authorVoiceSection：有亲笔时自动取样并带融合指令', () => {
 test('authorVoiceSection：未选名家时仍保持作者语感', () => {
   const n = novel({
     authorStyleId: '',
-    chapters: [{ index: 1, title: '第一章', content: '作者自己的叙述腔调。', words: 9, status: 'done', oid: 'o1' }]
+    chapters: [handWritten('作者自己的叙述腔调。')]
   })
   const t = authorVoiceSection(n, 2)
   assert.ok(t.includes('作者笔性'))
@@ -166,7 +210,7 @@ test('authorVoiceSection：未选名家时仍保持作者语感', () => {
 test('authorVoiceSection：关闭关联前文时不取样前文', () => {
   const n = novel({
     authorStyleId: 'gulong',
-    chapters: [{ index: 1, title: '第一章', content: '他转身走入风雪。', words: 8, status: 'done', oid: 'o1' }]
+    chapters: [handWritten('他转身走入风雪。')]
   })
   assert.equal(authorVoiceSection(n, 2, false), '')
   const msgs = chapterMessages(n, 2, { linkContext: false })

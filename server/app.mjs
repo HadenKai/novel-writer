@@ -3,7 +3,7 @@ import cors from 'cors'
 import fs from 'node:fs'
 import path from 'node:path'
 import crypto from 'node:crypto'
-import { execSync } from 'node:child_process'
+import { execFileSync } from 'node:child_process'
 import { fileURLToPath } from 'node:url'
 import {
   streamChat,
@@ -34,7 +34,9 @@ import {
   extractReferenceAnalysis,
   countTextUnits
 } from './ai.mjs'
+import { chatWindowBudget } from './ai-transport.mjs'
 import { collectResearch, mergeResearch, formatResearchContext } from './research.mjs'
+import { evidenceAfterEdit, normalizeVoiceEvidence, retainVoiceEvidence } from './author-voice.mjs'
 
 // 生成任务里统一用 callAI 这个名字（语义是「取一次完整回复」，底层就是流式调用）。
 // 保留别名而不是改名，是为了让 11 处任务执行器读起来一致、改动面最小。
@@ -48,6 +50,7 @@ import { recordWords, dailyTotals } from './stats.mjs'
 // 敏感词 / 过审检测：离线内置词典，只提示不拦截
 import { detectSensitive, CATEGORY_NAMES } from './sensitive.mjs'
 // 管家工具注册表：动作的分级 / 归类 / text 形态提示的单一真源
+import { captureBefore, proseActions, sealReceipt, targetHash } from './agent/guards.mjs'
 import { ACTION_TIERS, actionHint } from './agent/tools.mjs'
 // 写作 Agent：构思 → 起草 → 自检 → 修订 四阶段（只用于整章重写）
 import {
@@ -89,8 +92,6 @@ import {
   chatFile,
   pushHistory,
   snapshotChapters,
-  snapshotIntact,
-  deriveSessionTitle,
   normalizeChatStore,
   readChatStore,
   findSession,
@@ -112,6 +113,7 @@ import {
 // 模型配置与预置库（风格 / 模板 / 技能）
 import {
   listModels,
+  selectModel,
   resolveConn,
   customStyles,
   customTemplates,
@@ -190,8 +192,7 @@ app.post('/api/ai/parse-settings', async (req, res) => {
   if (raw.length < 10) return res.status(400).json({ error: '设定内容太短，直接手动填更方便' })
 
   // 分拣可指定模型（前端透传）；未指定时用书的默认模型
-  const wantConn = resolveConn(req.body?.modelId)
-  const conn = wantConn || resolveConn(novel.modelId)
+  const conn = resolveConn(req.body?.modelId || novel.modelId)
   if (!conn) return res.status(400).json({ error: '还没有配置模型，请先到【模型设置】添加' })
 
   try {
@@ -323,10 +324,19 @@ async function updateNovel(novelId, mutate) {
     const raw = await readJsonAsync(file, null)
     const novel = raw ? normalizeNovel(raw) : null
     if (!novel) return null
+    const tracked = new Map(
+      novel.chapters.filter(c => c.context?.voiceEvidence).map(c => [c.oid || c.index, c.content])
+    )
     const result = await mutate(novel)
     if (result === null) return null
     const mutated = result || novel
-    mutated.updatedAt = Date.now()
+    // 管家、审校、全书替换和撤销都能改正文；已消失的手写句不能在以后从 AI 稿里复活。
+    for (const c of mutated.chapters) {
+      if (c.context?.voiceEvidence && tracked.get(c.oid || c.index) !== c.content) {
+        c.context.voiceEvidence = retainVoiceEvidence(c.content, c.context.voiceEvidence)
+      }
+    }
+    mutated.updatedAt = Math.max(Date.now(), (Number(raw.updatedAt) || 0) + 1)
     await writeJsonAsync(file, mutated)
     return mutated
   })
@@ -342,7 +352,7 @@ async function saveChapterContentAtomic(novelId, idx, content, status, extra, ex
   let conflict = false
   await updateNovel(novelId, novel => {
     const existing = (novel.chapters || []).find(c => c.index === idx)
-    const existingHash = existing?.content ? hashText(existing.content) : ''
+    const existingHash = chapterRevision(novel, idx)
     if (expectedHash !== undefined && existingHash !== expectedHash) {
       conflict = true
       return null
@@ -400,24 +410,22 @@ app.post('/api/novels/:id/history/:hid/restore', async (req, res) => {
   if (!Array.isArray(list)) return res.status(400).json({ error: '版本历史数据损坏' })
   const h = list.find(x => x.id === req.params.hid)
   if (!h) return res.status(404).json({ error: '版本不存在' })
-  // 回滚前先校验正文块可读：若有块丢失，宁可整体拒绝，也不能用残缺内容覆盖现有书稿
-  if (!snapshotIntact(novel, h.snapshot)) {
+  // 自动留档会裁剪最老版本并回收其独占块；先取出正文，再校验即将写回的同一份数据。
+  const restored = snapshotChapters(novel, h.snapshot, buildChapterContext)
+  if (restored.some((c, i) => h.snapshot.chapters[i].ref && !c.content)) {
     return res.status(409).json({
       error: '该版本的正文块缺失（可能被外部清理），为避免覆盖现有书稿已中止回滚。请选择其它版本。'
     })
   }
-  // 回滚前先给当前状态留一份快照（走同一套 blob 去重，代价很低）
-  pushHistory(novel, '回滚前自动快照')
-  // 兼容多种快照格式：新版 chapters[].ref 指向正文块，旧版直接内嵌 content
-  const restored = snapshotChapters(novel, h.snapshot, buildChapterContext)
-  // 落库走书级事务：回滚的「读-改-写」若绕过写队列，正好撞上章节生成任务的
-  // 事务写入间隙时，整次回滚会被过期整书快照静默覆盖
-  await updateNovel(req.params.id, n => {
+  // 在书级事务里备份实际将被覆盖的版本，而不是排队前读到的版本。
+  const saved = await updateNovel(req.params.id, n => {
+    pushHistory(n, '回滚前自动快照')
     n.masterOutline = h.snapshot.masterOutline || ''
     n.outline = h.snapshot.outline || []
     n.chapters = restored
     return n
   })
+  if (!saved) return res.status(404).json({ error: '小说不存在' })
   res.json({ ok: true, chapters: restored.length })
 })
 
@@ -546,8 +554,8 @@ function normalizeChapterContext(ctx) {
     endingHook: str(ctx.endingHook),
     source: str(ctx.source),
     updatedAt: Number(ctx.updatedAt) || 0,
-    // 作者手改次数：用于识别「作者亲笔」章节，是 AI 对齐文风时优先级最高的样本
-    manualEdits: Number(ctx.manualEdits) || 0
+    manualEdits: Number(ctx.manualEdits) || 0,
+    voiceEvidence: normalizeVoiceEvidence(ctx.voiceEvidence)
   }
   return Object.values(out).some(v => v) ? out : undefined
 }
@@ -1077,6 +1085,7 @@ function syncChapterIndices(novel) {
 }
 
 app.delete('/api/novels/:id', (req, res) => {
+  if (novelRunningJob(req.params.id)) return res.status(409).json({ error: '本书有任务运行中，请先停止或等待任务完成' })
   // 软删除：整本书（正文/大纲/版本历史/研讨对话）移入回收站，可在回收站恢复
   const piece = recycleNovel(req.params.id)
   res.json({ ok: true, recycled: piece })
@@ -1234,7 +1243,7 @@ app.post('/api/kb/ask', (req, res) => {
       })) {
         if (job.stopRequested) throw new Error('已停止')
         // restart：传输层自动重试后思考从头再来，清空上一轮片段避免整段重复
-        if (part.type === 'reasoning') job.reasoning = part.restart ? '' : job.reasoning + part.text
+        if (part.type === 'reasoning') appendReasoning(job, part)
         else if (part.type === 'content') job.stream += part.text
       }
       const answer = job.stream.trim()
@@ -1308,6 +1317,7 @@ function newJob(novelId, type) {
     type, // 'outline' | 'chapter' | 'master' | 'detect' | 'inspire' | 'chat' | 'consistency'
     kind: 'write', // write | continue | polish
     status: 'running', // running | done | error | stopped
+    revision: 0, // 正文与推理共用一代游标，任一替换都使两段旧偏移失效
     stream: '',
     reasoning: '', // 思考型模型的推理过程，与正文分开存放展示
     chapterIndex: null,
@@ -1331,6 +1341,12 @@ function newJob(novelId, type) {
 
 // 注册任务：入任务表（清理在任务结束后才安排，避免长任务被自己删掉）
 function registerJob(job) {
+  // 停服前已接收的 HTTP 请求可能在 await 后才登记任务。
+  if (stopping) {
+    job.stopRequested = true
+    job.ctrl.abort()
+  }
+  unfinishedJobs++
   jobs.set(job.id, job)
   // 兜底回收：流悬挂 / finish 未执行的任务 2 小时后强制结束并出表，
   // 否则 jobs Map 泄漏且同书同类任务永久 409。
@@ -1367,7 +1383,8 @@ function registerJob(job) {
  * 才有办法追到具体原因（模型名不对 / 参数不被支持 / 密钥无权限）。
  */
 function failJob(job, e) {
-  job.error = String(e?.message || e)
+  job.error =
+    String(e?.message || e) + (job.recoverySaved && !job.truncated ? '（中断稿已存入版本历史，正文未改。）' : '')
   job.errorStatus = Number(e?.status) || null
   job.errorCode =
     e?.code || (job.errorStatus === 403 ? 'MODEL_FORBIDDEN' : job.errorStatus === 400 ? 'MODEL_BAD_REQUEST' : '')
@@ -1379,19 +1396,36 @@ function failJob(job, e) {
 
 // 任务结束后延迟清理，保留一段时间供前端查看结果
 function scheduleCleanup(job) {
+  unfinishedJobs--
   const t = setTimeout(
     () => {
       if (job.status !== 'running') {
         jobs.delete(job.id)
         // 释放 2h 兜底守卫：它闭包持有 job（含整段 stream），不清会导致已结束任务长期占内存
         if (job.guardTimer) clearTimeout(job.guardTimer)
-        job.stream = ''
-        job.reasoning = ''
+        replaceStream(job, '')
+        resetReasoning(job)
       }
     },
     30 * 60 * 1000
   )
   t.unref?.()
+}
+
+// 只有使旧前缀失效的写入才换代。普通追加不比较全文，读端只比较代号和长度。
+function replaceStream(job, text) {
+  job.revision++
+  job.stream = text
+}
+
+function resetReasoning(job) {
+  job.revision++
+  job.reasoning = ''
+}
+
+function appendReasoning(job, part) {
+  if (part.restart) resetReasoning(job)
+  else job.reasoning += part.text
 }
 
 function jobPublic(job) {
@@ -1420,24 +1454,28 @@ function jobPublic(job) {
  *
  * 这里按调用方给的游标切一刀：
  *   since.streamLen / since.reasoningLen  —— 上次已收到的字符数
- * 响应里给出对应的增量与新的游标，前端只需 append。
- * 游标是「字符数」而非字节数，和 job.stream 的字符串长度严格对应；
- * 若前端发现服务端返回的长度小于自己的长度（理论上不该发生，除非任务被重置），
- * 则视为 Reset，前端整体替换而不是 append。
+ * 偏移采用 JS 字符串长度。携带 revision 时，跨代或偏移越界返回 reset 和当前两段全文。
+ * 未携带 revision 的旧轮询调用方仍按长度切片。
  */
 function jobDelta(job, since) {
   const full = typeof job.stream === 'string' ? job.stream : ''
   const reasoning = typeof job.reasoning === 'string' ? job.reasoning : ''
   const sLen = Math.max(0, Math.min(Number(since?.streamLen) || 0, full.length))
   const rLen = Math.max(0, Math.min(Number(since?.reasoningLen) || 0, reasoning.length))
+  const reset =
+    since.revision !== undefined &&
+    (Number(since.revision) !== job.revision ||
+      Number(since.streamLen) > full.length ||
+      Number(since.reasoningLen) > reasoning.length)
   const base = jobPublic(job)
   // stream / reasoning 全量字段对增量调用方没有意义，去掉避免白白序列化
   const { stream: _s, reasoning: _r, ...meta } = base
   return {
     ...meta,
     delta: {
-      stream: full.slice(sLen),
-      reasoning: reasoning.slice(rLen),
+      ...(reset ? { reset: true } : {}),
+      stream: reset ? full : full.slice(sLen),
+      reasoning: reset ? reasoning : reasoning.slice(rLen),
       streamLen: full.length,
       reasoningLen: reasoning.length
     }
@@ -1459,8 +1497,7 @@ async function runMasterJob(job) {
   })) {
     if (job.stopRequested) throw new Error('已停止')
     if (part.type === 'reasoning') {
-      if (part.restart) job.reasoning = ''
-      else job.reasoning += part.text
+      appendReasoning(job, part)
     } else if (part.type === 'meta') {
       if (part.truncated) job.truncated = true
     } else if (part.type === 'content') {
@@ -1471,7 +1508,7 @@ async function runMasterJob(job) {
   const text = full.trim()
   if (!text) throw new Error('AI 未返回有效内容，请重试')
   if (job.truncated)
-    job.stream = text + '\n\n⚠️ 输出达到模型长度上限被截断，以上可能不是完整总纲；可换输出上限更大的模型重试。'
+    replaceStream(job, text + '\n\n⚠️ 输出达到模型长度上限被截断，以上可能不是完整总纲；可换输出上限更大的模型重试。')
   const fresh = getNovel(job.novelId)
   // 生成期间用户手改了总纲 → 拒绝覆盖（无论开始是否为空，凡与开始时不同的都拒绝）
   if ((fresh.masterOutline || '') !== (novel.masterOutline || '')) {
@@ -1501,8 +1538,7 @@ async function runOutlineJob(job) {
     })) {
       if (job.stopRequested) throw new Error('已停止')
       if (part.type === 'reasoning') {
-        if (part.restart) job.reasoning = ''
-        else job.reasoning += part.text
+        appendReasoning(job, part)
       } else if (part.type === 'content') {
         full += part.text
         job.stream = full
@@ -1522,7 +1558,7 @@ async function runOutlineJob(job) {
 
   // 解析失败自动重试一次：把模型上次的错误输出回给它，明确要求纯 JSON 数组
   if (!outline || !outline.length) {
-    job.stream = ''
+    replaceStream(job, '')
     full = await collect([
       ...outlineMessages(novel, { ...opts, base }),
       { role: 'assistant', content: String(full).slice(0, 2000) },
@@ -1594,8 +1630,7 @@ async function runOutlineRewriteJob(job) {
     })) {
       if (job.stopRequested) throw new Error('已停止')
       if (part.type === 'reasoning') {
-        if (part.restart) job.reasoning = ''
-        else job.reasoning += part.text
+        appendReasoning(job, part)
       } else if (part.type === 'content') {
         full += part.text
         job.stream = full
@@ -1610,7 +1645,7 @@ async function runOutlineRewriteJob(job) {
 
   // 解析失败重试一次
   if (!rewritten || !rewritten.length) {
-    job.stream = ''
+    replaceStream(job, '')
     full = await collect([
       ...outlineRewriteMessages(novel, indices),
       { role: 'assistant', content: String(full).slice(0, 2000) },
@@ -1672,6 +1707,7 @@ async function collectOnce(job, conn, messages, maxTokens) {
   let out = ''
   for await (const part of callAI(conn, { messages, signal: job.ctrl.signal, maxTokens })) {
     if (job.stopRequested) throw new Error('已停止')
+    if (part.truncated || part.incomplete) throw new Error('方案不完整')
     if (part.type === 'content') out += part.text
   }
   return out
@@ -1685,9 +1721,12 @@ async function streamInto(job, conn, messages, maxTokens) {
   for await (const part of callAI(conn, { messages, signal: job.ctrl.signal, maxTokens })) {
     if (job.stopRequested) throw new Error('已停止')
     if (part.type === 'reasoning') {
-      if (part.restart) job.reasoning = ''
-      else job.reasoning += part.text
+      appendReasoning(job, part)
     } else if (part.type === 'meta') {
+      if (part.incomplete || (!part.truncated && part.finishReason && !/^stop$/i.test(part.finishReason)))
+        throw new Error('正文输出中断，未正常结束')
+      if (part.cachedTokens !== undefined) job.cachedTokens = part.cachedTokens
+      else delete job.cachedTokens
       truncated = !!part.truncated
       finishReason = part.finishReason || ''
     } else if (part.type === 'content') {
@@ -1705,17 +1744,45 @@ async function runChapterJob(job) {
   const idx = job.chapterIndex
   const kind = job.kind || 'write' // write | continue | polish | revise | deai
   const before = (novel.chapters || []).find(c => c.index === idx)
-  const beforeHash = before?.content ? hashText(before.content) : ''
+  const beforeHash = chapterRevision(novel, idx)
+  const saveInterrupted = async partial => {
+    if (job.previewOnly || !partial) return
+    const content = kind === 'continue' ? joinContinue(before?.content, partial) : partial
+    if (!before?.content?.trim()) {
+      if (!job.truncated && countTextUnits(partial) <= 50) return
+      job.savedDraft = await saveChapterContent(job.novelId, idx, content, 'draft', undefined, beforeHash)
+      return
+    }
+    // 已有作者稿时把中断稿单独留在版本历史，绝不作为正文写回。
+    await withFile(novelFile(job.novelId), () => {
+      const fresh = getNovel(job.novelId)
+      if (!fresh || chapterRevision(fresh, idx) !== beforeHash) return
+      const c = fresh.chapters.find(c => c.index === idx)
+      Object.assign(c, { content, words: countTextUnits(content), status: 'draft' })
+      job.recoverySaved = pushHistory(fresh, `第${idx}章 AI 中断稿（未采用）`) === true
+    })
+  }
   // 关联前文：任务级开关 > 书级偏好（novel.linkContext，默认开）
   const linkContext = typeof job.linkContext === 'boolean' ? job.linkContext : novel.linkContext !== false
   // 知识库检索：用本章标题+大纲摘要当查询，捞相关块（正文管线此前只进管家对话，这是补齐）
   const curOutline = (novel.outline || []).find(o => o.index === idx)
   const kbQuery = `${curOutline?.title || ''} ${curOutline?.summary || ''}`.trim()
-  const kbContext = kbQuery ? kbContextText(searchKb(kbQuery, { topK: 4, budget: 1200 }).hits) : ''
+  const kbContext =
+    kbQuery && job.useKb !== false ? kbContextText(searchKb(kbQuery, { topK: 4, budget: 1200 }).hits) : ''
   const limit = promptLimitFor(conn)
   // 写作 Agent：只有「整章重写」走四阶段（构思/起草/自检/修订）；
   // 续写/润色/改稿/降 AI 都是对既有正文的一次性变换，加方案与审稿只会更慢更贵。
   const agentMode = !!job.agent && kind === 'write'
+  // 编辑器的本次要求必须贯穿构思、起草和修订。先为它留空间，不写入永久设定。
+  const instruction =
+    kind === 'write' && job.extraPrompt?.trim() ? '\n\n【作者本次写作要求】\n' + job.extraPrompt.trim() : ''
+  const guided = (budget, build) => {
+    if (instruction && budget - instruction.length < 1000)
+      throw new Error('本次写作要求过长，请精简要求或换用更大上下文的模型')
+    const messages = build(budget - instruction.length)
+    if (instruction) messages.at(-1).content += instruction
+    return messages
+  }
 
   let messages
   let brief = null
@@ -1726,10 +1793,9 @@ async function runChapterJob(job) {
       const raw = await collectOnce(
         job,
         conn,
-        chapterBriefMessages(novel, idx, {
-          limit: limit ? Math.min(limit, 12000) : 12000,
-          linkContext
-        }),
+        guided(Math.min(limit || 12000, 12000), budget =>
+          chapterBriefMessages(novel, idx, { limit: budget, linkContext })
+        ),
         2048
       )
       const parsed = extractJsonObject(raw)
@@ -1742,18 +1808,22 @@ async function runChapterJob(job) {
       if (job.stopRequested) throw e
       job.stageNote = '方案生成失败，直接起草'
     }
-    messages = chapterMessages(novel, idx, { linkContext, kbContext, brief, limit })
+    messages = guided(limit || 150000, budget =>
+      chapterMessages(novel, idx, { linkContext, kbContext, brief, limit: budget })
+    )
   } else {
     messages =
       kind === 'continue'
-        ? continueMessages(novel, idx, job.extraPrompt, { kbContext, limit })
+        ? continueMessages(novel, idx, job.extraPrompt, { kbContext, limit, linkContext })
         : kind === 'polish'
           ? polishMessages(novel, idx, job.extraPrompt, { kbContext, limit })
           : kind === 'revise'
             ? reviseMessages(novel, idx, job.extraPrompt, { kbContext, limit })
             : kind === 'deai'
               ? dehumanizeMessages(novel, idx, job.extraPrompt, { limit })
-              : chapterMessages(novel, idx, { linkContext, kbContext, limit })
+              : guided(limit || 150000, budget =>
+                  chapterMessages(novel, idx, { linkContext, kbContext, limit: budget })
+                )
   }
 
   let full = ''
@@ -1761,32 +1831,19 @@ async function runChapterJob(job) {
   let finishReason = ''
   job.stage = 'draft'
   job.stageNote = ''
-  job.stream = ''
+  replaceStream(job, '')
   try {
     const drafted = await streamInto(job, conn, messages, chapterMaxTokens(novel, kind))
     full = drafted.full
     truncated = drafted.truncated
     finishReason = drafted.finishReason
   } catch (e) {
-    // 停笔或中途失败时，把已生成的文字保存为草稿，避免劳动成果丢失。
-    // 覆盖前先留版本快照：草稿会**整体替换**章节正文（润色/修改/降AI 尤其如此），
-    // 失败路径原先既不留快照也不做防覆盖校验——中途停笔一次，整章成品就被半截草稿顶掉。
+    // 停笔、断网或截断只在空章存草稿。已有正文保留原样，半成品仅在任务中展示。
     // 注意取 job.stream 而不是 full：流中途抛错时 full 还没被赋值，已生成的部分只在 job.stream 里。
     const partial = cleanChapter(job.stream || full)
-    if (!job.previewOnly && partial && countTextUnits(partial) > 50) {
-      const draftContent = kind === 'continue' ? joinContinue(before?.content, partial) : partial
-      const fresh = getNovel(job.novelId)
-      const existing = (fresh?.chapters || []).find(c => c.index === idx)
-      if (existing?.content?.trim()) pushHistory(fresh, `停笔存草稿前（第${idx}章）`)
-      try {
-        const saved = await saveChapterContent(job.novelId, idx, draftContent, 'draft', undefined, beforeHash)
-        if (!saved) throw new Error('小说不存在')
-        job.savedDraft = true
-      } catch {
-        // 草稿没写成（生成期间被手动修改，防覆盖校验拒绝 / 落盘失败）：
-        // 保留真正的失败原因（已停止 / 网络原因），用户手改的正文保持原样不被覆盖
-      }
-    }
+    await saveInterrupted(partial).catch(() => {
+      job.recoverySaved = false
+    })
     throw e
   }
 
@@ -1796,18 +1853,12 @@ async function runChapterJob(job) {
     job.truncated = true
     job.finishReason = finishReason || 'length'
     const partial = cleanChapter(full)
-    if (partial && !job.previewOnly) {
-      const draftContent = kind === 'continue' ? joinContinue(before?.content, partial) : partial
-      const fresh = getNovel(job.novelId)
-      const existing = (fresh?.chapters || []).find(c => c.index === idx)
-      if (existing?.content?.trim()) pushHistory(fresh, `截断存草稿前（第${idx}章）`)
-      const saved = await saveChapterContent(job.novelId, idx, draftContent, 'draft', undefined, beforeHash)
-      if (!saved) throw new Error('草稿保存失败，未能写入本地数据')
-      job.savedDraft = true
-    }
+    await saveInterrupted(partial).catch(() => {
+      job.recoverySaved = false
+    })
     job.outputChars = countTextUnits(partial)
     throw new Error(
-      `模型输出达到上限被截断（finish_reason=${finishReason || 'length'}），已把已生成部分保存为草稿。可调低每章目标字数、更换输出上限更大的模型，或用「续写」接着写完。`
+      `模型输出达到上限被截断（finish_reason=${finishReason || 'length'}），${job.savedDraft ? '已把已生成部分保存为草稿' : job.recoverySaved ? '中断稿已存入版本历史，正文未改' : '未写入正文，请及时复制需要的片段'}。可调低每章目标字数、更换输出上限更大的模型，或用「续写」接着写完。`
     )
   }
 
@@ -1819,48 +1870,52 @@ async function runChapterJob(job) {
       try {
         job.stage = 'review'
         job.stageNote = '正在自检'
-        const reviewRaw = await collectOnce(
-          job,
-          conn,
-          chapterReviewMessages(novel, idx, draftText, { limit: limit ? Math.min(limit, 30000) : 30000 }),
-          2048
+        const reviewMessages = guided(Math.min(limit || 30000, 30000), budget =>
+          chapterReviewMessages(novel, idx, draftText, { limit: budget, linkContext })
         )
-        const report = extractJsonObject(reviewRaw) || null
+        // 中间报告不进入正文流。即使截断处恰好能解析出 JSON，也不能算完成自检。
+        let reviewRaw = ''
+        for await (const part of callAI(conn, { messages: reviewMessages, signal: job.ctrl.signal, maxTokens: 2048 })) {
+          if (job.stopRequested) throw new Error('已停止')
+          if (part.incomplete || part.truncated) throw new Error('审稿报告被截断')
+          if (part.type === 'content') reviewRaw += part.text
+        }
+        const report = extractJsonObject(reviewRaw)
         const issues = pickActionableIssues(report)
-        job.review = { ...(report && typeof report === 'object' ? report : {}), issues }
+        job.review = report
         if (issues.length) {
           job.stage = 'revise'
           job.stageNote = `按 ${issues.length} 条意见修订`
-          job.stream = ''
+          replaceStream(job, '')
           const fixed = await streamInto(
             job,
             conn,
-            chapterFixMessages(novel, idx, draftText, issues, { limit: limit ? Math.min(limit, 45000) : 45000 }),
+            guided(Math.min(limit || 45000, 45000), budget =>
+              chapterFixMessages(novel, idx, draftText, issues, { limit: budget, linkContext })
+            ),
             chapterMaxTokens(novel, kind)
           )
           const fixedText = cleanChapter(fixed.full)
-          // 修订版被截断或明显短于初稿 → 判定为「改坏了」，回退初稿
-          if (
-            fixedText &&
-            !fixed.truncated &&
-            countTextUnits(fixedText) >= Math.floor(countTextUnits(draftText) * 0.6)
-          ) {
-            full = fixedText
-            job.stream = fixedText
-            job.revised = true
-            job.stageNote = `已按 ${issues.length} 条意见修订`
-          } else {
-            job.stream = draftText
-            job.stageNote = '修订未完成，保留初稿'
-          }
+          if (fixed.truncated) throw new Error('修订稿被截断')
+          if (fixedText === draftText) throw new Error('返回内容与初稿相同')
+          const words = countTextUnits(fixedText)
+          if (issues.some(it => it.type === '篇幅')) {
+            const target = novel.targetWords || 2000
+            if (words < target * 0.85 || words > target * 1.15) throw new Error('修订稿未达到目标篇幅范围')
+          } else if (words < Math.floor(countTextUnits(draftText) * 0.6)) throw new Error('修订稿明显过短')
+          full = fixedText
+          replaceStream(job, fixedText)
+          job.revised = true
+          job.stageNote = `已采用修订稿，本轮有 ${issues.length} 条必改意见`
         } else {
-          job.stageNote = '自检通过，无需修订'
+          job.stageNote = report.issues.length ? '自检仅有低优先级意见，保留初稿' : '自检未发现问题，无需修订'
         }
       } catch (e) {
         if (job.stopRequested) throw e
-        job.stream = cleanChapter(full)
-        job.stageNote = `自检未完成，保留初稿：${e.message || e}`
-        appendLog('writer-agent', `第 ${idx} 章自检失败：${e.message || e}`)
+        const stage = job.stage === 'revise' ? '修订' : '自检'
+        replaceStream(job, draftText)
+        job.stageNote = `${stage}未完成，保留初稿：${e.message || e}`
+        appendLog('writer-agent', `第 ${idx} 章${stage}未完成：${e.message || e}`)
       }
     }
   }
@@ -1869,6 +1924,7 @@ async function runChapterJob(job) {
   let content = cleanChapter(full)
   if (!content) throw new Error('AI 未返回有效内容，请重试')
 
+  if (job.stopRequested) throw new Error('已停止')
   if (job.previewOnly) {
     if (!before) throw new Error('待审校章节不存在')
     const candidate = kind === 'continue' ? joinContinue(before.content, content) : content
@@ -1890,7 +1946,7 @@ async function runChapterJob(job) {
   const existing = (fresh.chapters || []).find(c => c.index === idx)
   // 生成期间用户手改了本章 → 拒绝直接覆盖，避免接缝错乱。
   // 包含用户把正文清空的情况：beforeHash 非空、nowHash 为空也必须拒绝。
-  const nowHash = existing?.content ? hashText(existing.content) : ''
+  const nowHash = chapterRevision(fresh, idx)
   if (nowHash !== beforeHash) {
     throw new Error('本章在生成期间被手动修改过，为避免覆盖你的改动，本次结果未写入。可重新发起。')
   }
@@ -1935,7 +1991,7 @@ async function runDetectJob(job) {
       if (job.stopRequested) throw new Error('已停止')
       if (part.type === 'reasoning') {
         // 传输层重试会发 restart：不清空就把上一轮思考整段重复拼进来
-        job.reasoning = part.restart ? '' : job.reasoning + part.text
+        appendReasoning(job, part)
       } else if (part.type === 'meta') {
         if (part.truncated) job.truncated = true
       } else if (part.type === 'content') {
@@ -2012,7 +2068,7 @@ async function runDeconstructJob(job) {
       signal: job.ctrl.signal
     })) {
       if (job.stopRequested) throw new Error('已停止')
-      if (part.type === 'reasoning') job.reasoning = part.restart ? '' : job.reasoning + part.text
+      if (part.type === 'reasoning') appendReasoning(job, part)
       else if (part.type === 'meta') {
         if (part.truncated) chunkTrunc = true
       } else if (part.type === 'content') {
@@ -2024,7 +2080,7 @@ async function runDeconstructJob(job) {
       `### ${c.label}（第 ${i + 1} 块）\n${out.trim()}${chunkTrunc ? '\n（注：本块输出被长度上限截断，结论可能不完整）' : ''}`
     )
     job.chunkDone = i + 1
-    job.stream = findings.join('\n\n')
+    replaceStream(job, findings.join('\n\n'))
   }
 
   let report = ''
@@ -2035,7 +2091,7 @@ async function runDeconstructJob(job) {
     signal: job.ctrl.signal
   })) {
     if (job.stopRequested) throw new Error('已停止')
-    if (part.type === 'reasoning') job.reasoning = part.restart ? '' : job.reasoning + part.text
+    if (part.type === 'reasoning') appendReasoning(job, part)
     else if (part.type === 'content') report += part.text
   }
   report = report.trim()
@@ -2067,8 +2123,7 @@ async function runInspireJob(job) {
   })) {
     if (job.stopRequested) throw new Error('已停止')
     if (part.type === 'reasoning') {
-      if (part.restart) job.reasoning = ''
-      else job.reasoning += part.text
+      appendReasoning(job, part)
     } else if (part.type === 'meta') {
       if (part.truncated) job.truncated = true
     } else if (part.type === 'content') {
@@ -2093,8 +2148,7 @@ async function runConsistencyJob(job) {
   })) {
     if (job.stopRequested) throw new Error('已停止')
     if (part.type === 'reasoning') {
-      if (part.restart) job.reasoning = ''
-      else job.reasoning += part.text
+      appendReasoning(job, part)
     } else if (part.type === 'meta') {
       if (part.truncated) job.truncated = true
     } else if (part.type === 'content') {
@@ -2124,8 +2178,14 @@ function joinContinue(prev, add) {
   return p ? `${p}\n\n${add}` : add
 }
 
-function hashText(s) {
-  return crypto.createHash('sha1').update(String(s)).digest('hex')
+function chapterRevision(novel, index) {
+  const chapter = novel.chapters.find(c => c.index === index)
+  const row = novel.outline.find(o => o.index === index)
+  // 即使两章都是空稿或有完全相同的正文，删除、重排后也不能把结果写到另一章。
+  return crypto
+    .createHash('sha256')
+    .update(JSON.stringify([chapter?.oid, chapter?.title, chapter?.content, row]))
+    .digest('hex')
 }
 
 // 统一的章节落盘：保持 oid 关联、标题继承，并写入连续性上下文快照。
@@ -2272,6 +2332,21 @@ app.post('/api/generate/outline-rewrite', (req, res) => {
   }))
 })
 
+// 候选稿只在任务表保留期内可按请求编号接回。查询不会启动生成。
+function findPreviewJob(novelId, requestId) {
+  for (const job of jobs.values()) {
+    if (job.type === 'chapter' && job.previewOnly && job.novelId === novelId && job.previewRequestId === requestId)
+      return job
+  }
+}
+app.get('/api/novels/:id/preview-receipts/:requestId', (req, res) => {
+  const { id, requestId } = req.params
+  if (!ID_RE.test(id) || !ID_RE.test(requestId)) return res.status(400).json({ error: '作品或请求编号无效' })
+  const job = findPreviewJob(id, requestId)
+  if (!job) return res.status(404).json({ error: '没有查到候选稿任务，可能已过期' })
+  res.json(jobPublic(job))
+})
+
 // 启动：生成单章（可指定正文用模型；linkContext=false 时不关联前文；agent=true 走四阶段写作）
 app.post('/api/generate/chapter', (req, res) => {
   const novelId = req.body?.novelId
@@ -2279,11 +2354,38 @@ app.post('/api/generate/chapter', (req, res) => {
   const novel = getNovel(novelId)
   if (!novel) return res.status(404).json({ error: '小说不存在' })
   if (!Number.isSafeInteger(chapterIndex) || chapterIndex < 1) return res.status(400).json({ error: '章节序号不合法' })
-  const agent = !!req.body?.agent
+  const agent = req.body?.agent === true
   const kindRaw = String(req.body?.kind || 'write')
-  const kind = ['write', 'continue', 'polish', 'revise'].includes(kindRaw) ? kindRaw : 'write'
+  if (!['write', 'continue', 'polish', 'revise'].includes(kindRaw))
+    return res.status(400).json({ error: '未知的写作任务类型' })
+  const kind = kindRaw
   const extraPrompt = String(req.body?.extraPrompt || '').trim()
   const chapter = (novel.chapters || []).find(c => c.index === chapterIndex)
+  const { previewOnly, previewRequestId, expectedChapter } = req.body
+  if (
+    (previewOnly !== undefined && typeof previewOnly !== 'boolean') ||
+    (expectedChapter !== undefined && previewOnly !== true) ||
+    (previewRequestId !== undefined &&
+      (!previewOnly || typeof previewRequestId !== 'string' || !ID_RE.test(previewRequestId)))
+  ) {
+    return res.status(400).json({ error: '候选稿请求参数无效' })
+  }
+  if (previewRequestId && findPreviewJob(novelId, previewRequestId))
+    return res.status(409).json({ error: '这次候选稿任务已经接收，请查看原任务' })
+  if (previewOnly && !chapter) return res.status(404).json({ error: '待生成候选稿的章节不存在' })
+  if (
+    expectedChapter !== undefined &&
+    (!expectedChapter ||
+      !chapter ||
+      (chapter.oid || '') !== (expectedChapter.oid || '') ||
+      chapter.title !== expectedChapter.title ||
+      chapter.content !== expectedChapter.content)
+  ) {
+    return res.status(409).json({ error: '章节已变更或重新排序。请刷新并核对正文后再生成。' })
+  }
+  if (previewOnly && !resolveConn(req.body?.modelId || novel.modelId)) {
+    return res.status(400).json({ error: '所选模型不可用，请重新选择后再生成。' })
+  }
   if ((kind === 'continue' || kind === 'polish') && !chapter?.content?.trim())
     return res.status(400).json({ error: '本章还没有正文，无法续写或润色' })
   if (kind === 'revise' && !extraPrompt) return res.status(400).json({ error: '请描述需要修改的问题' })
@@ -2297,7 +2399,11 @@ app.post('/api/generate/chapter', (req, res) => {
     job.agent = agent && kind === 'write'
     job.agentDepth = req.body?.agentDepth === 'draft' ? 'draft' : 'full'
     // 写作页的 AI 面板只要一份候选稿，不直接覆盖正文：走 previewOnly，作者确认后才落盘
-    job.previewOnly = !!req.body?.previewOnly
+    job.previewOnly = previewOnly === true
+    if (job.previewOnly) {
+      job.chapterOid = chapter.oid
+      job.previewRequestId = previewRequestId
+    }
     return job
   })
 })
@@ -2397,8 +2503,8 @@ app.post('/api/generate/all', (req, res) => {
         })()
         if (next == null || total === 0) break
         job.chapterIndex = next
-        job.stream = ''
-        job.reasoning = ''
+        replaceStream(job, '')
+        resetReasoning(job)
         job.error = ''
         // 每章开写前复位上一章的阶段/截断/草稿标志：否则某章截断后，
         // 后续成功的章节仍带着旧的 truncated/savedDraft，前端误报「被截断」
@@ -2475,8 +2581,8 @@ app.post('/api/generate/batch-refine', (req, res) => {
       for (const idx of indices) {
         if (job.stopRequested) throw new Error('已停止')
         job.chapterIndex = idx
-        job.stream = ''
-        job.reasoning = ''
+        replaceStream(job, '')
+        resetReasoning(job)
         job.error = ''
         try {
           await runChapterJob(job)
@@ -2522,7 +2628,7 @@ app.post('/api/jobs/:id/proposals/:proposalId/accept', async (req, res) => {
     chapter.status = 'done'
     chapter.context = {
       ...(chapter.context || {}),
-      ...buildChapterContext(novel, chapter.index, proposal.content, 'manual')
+      ...buildChapterContext(novel, chapter.index, proposal.content, 'generated')
     }
     return novel
   })
@@ -2574,7 +2680,7 @@ app.get('/api/diagnostics', (req, res) => {
   const novelId = String(req.query.novelId || '')
   const novel = novelId ? getNovel(novelId) : null
   const wantId = novel?.modelId || ''
-  const picked = (wantId && models.find(m => m.id === wantId)) || def || null
+  const picked = selectModel(models, wantId)
   const brief = m => (m ? { name: m.name, model: m.model, baseUrl: m.baseUrl, provider: m.provider || 'openai' } : null)
   let errors = []
   try {
@@ -2595,7 +2701,7 @@ app.get('/api/diagnostics', (req, res) => {
     hasKey: !!picked?.apiKey,
     defaultModel: brief(def),
     novelModel: brief(picked),
-    novelModelSource: wantId ? (novel.modelId === picked?.id ? 'book' : 'fallback') : 'default',
+    novelModelSource: wantId ? (picked ? 'book' : 'missing') : 'default',
     recentErrors: errors
   })
 })
@@ -2623,8 +2729,29 @@ app.get('/api/novels/:id/chat', (req, res) => {
   }
 })
 
+// 丢失 202 时只查落盘的用户消息。任务回收后仍能确认接收，但不启动第二次生成。
+app.get('/api/novels/:id/chat-receipts/:requestId', (req, res) => {
+  const { id, requestId } = req.params
+  if (!ID_RE.test(id) || !ID_RE.test(requestId)) return res.status(400).json({ error: '作品或请求编号无效' })
+  try {
+    const store = readChatStore(id)
+    for (const session of store.sessions) {
+      const message = session.messages.find(m => m.role === 'user' && m.requestId === requestId)
+      if (!message) continue
+      const job = jobs.get(message.jobId)
+      const found = job?.type === 'chat' && job.novelId === id && job.sessionId === session.id
+      return res.json({ sessionId: session.id, jobId: found ? job.id : null })
+    }
+    res.status(404).json({ error: '没有查到这条消息的回执' })
+  } catch (e) {
+    chatRouteError(res, e)
+  }
+})
+
 // 新建会话
 app.post('/api/novels/:id/chat', async (req, res) => {
+  if (hasRunningSameKind(req.params.id, 'chat'))
+    return res.status(409).json({ error: '请等待管家回复完成或先停止，再管理会话' })
   try {
     const session = await createChatSession(req.params.id, req.body?.title)
     res.status(201).json({ session, activeId: session.id })
@@ -2640,7 +2767,13 @@ app.get('/api/novels/:id/chat/:sid', (req, res) => {
     const s = findSession(store, req.params.sid)
     if (!s) return res.status(404).json({ error: '会话不存在' })
     res.json({
-      session: { id: s.id, title: s.title, createdAt: s.createdAt, updatedAt: s.updatedAt, messages: s.messages }
+      session: {
+        id: s.id,
+        title: s.title,
+        createdAt: s.createdAt,
+        updatedAt: s.updatedAt,
+        messages: s.messages.filter(m => !m.checkpoint || jobs.get(m.checkpoint)?.status !== 'running')
+      }
     })
   } catch (e) {
     chatRouteError(res, e)
@@ -2669,6 +2802,8 @@ app.patch('/api/novels/:id/chat/:sid', async (req, res) => {
 
 // 删除单个会话
 app.delete('/api/novels/:id/chat/:sid', async (req, res) => {
+  if (hasRunningSameKind(req.params.id, 'chat'))
+    return res.status(409).json({ error: '请等待管家回复完成或先停止，再管理会话' })
   try {
     let found = false
     const saved = await updateChatStore(req.params.id, store => {
@@ -2687,6 +2822,8 @@ app.delete('/api/novels/:id/chat/:sid', async (req, res) => {
 
 // 清空该书全部会话
 app.delete('/api/novels/:id/chat', async (req, res) => {
+  if (hasRunningSameKind(req.params.id, 'chat'))
+    return res.status(409).json({ error: '请等待管家回复完成或先停止，再管理会话' })
   try {
     // 清空 = 覆写为空存储，而不是删除文件。
     // 注意：writeJson 会留一份 .bak，readJson 在主文件缺失时会回退到 .bak——
@@ -2750,7 +2887,8 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
   const OBJ_KEYS = ['name', 'role', 'personality', 'appearance', 'background', 'notes']
   const parseObj = (a, raw, keys = OBJ_KEYS) => {
     const o = safe(() => JSON.parse(raw), null)
-    if (o && typeof o === 'object') return o
+    if (o && typeof o === 'object' && !Array.isArray(o))
+      return Object.fromEntries(keys.filter(k => typeof o[k] === 'string').map(k => [k, o[k]]))
     const out = {}
     for (const k of keys) {
       if (a[k] != null && a[k] !== '') out[k] = typeof a[k] === 'object' ? JSON.stringify(a[k]) : String(a[k])
@@ -2787,7 +2925,7 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
   for (const a of actions) {
     const raw = String(a.text ?? '').trim()
     const idx = Number(a.chapter ?? a.chapterIndex) || 0
-    const tier = ACTION_TIERS[a.type] || 'unknown'
+    const tier = Object.hasOwn(ACTION_TIERS, a.type) ? ACTION_TIERS[a.type] : 'unknown'
     const meta = { type: a.type, chapter: idx, text: raw, before: '', tier }
     // push = 已应用；reject = 被拒（附原因）；fail = 执行异常（附原因）；start = 已启动后台任务
     const push = e => applied.push({ ...meta, status: 'applied', ...e })
@@ -2797,6 +2935,10 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
     const start = e => applied.push({ ...meta, status: 'started', ...e })
     if (tier === 'unknown') {
       reject(`不支持的动作类型「${a.type}」`, { label: `未知动作：${a.type}` })
+      continue
+    }
+    if (!Number.isSafeInteger(idx) || idx < 0) {
+      reject('章号必须是正整数')
       continue
     }
     if (tier === 'danger' && !allowDangerous) {
@@ -2846,7 +2988,7 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
         const before = novel[key]
         const rawNum = raw || (a.value != null ? String(a.value) : a.count != null ? String(a.count) : '')
         const n = safe(() => Math.floor(Number(rawNum)), NaN)
-        if (!Number.isFinite(n) || n <= 0) {
+        if (!Number.isSafeInteger(n) || n <= 0) {
           reject(`「${NUMERIC_FIELD[key]}」需要一个大于 0 的数字，收到「${rawNum || '（空）'}」`)
         } else if (n === before) {
           reject(`「${NUMERIC_FIELD[key]}」已经是 ${n}，无需修改`)
@@ -2871,8 +3013,10 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
           continue
         }
         const before = { ...novel.protagonist }
-        // 人物照片只由作者上传，模型给的 portrait 一律不认
-        delete obj.portrait
+        if (!Object.keys(obj).length) {
+          reject('主角设定缺少有效字段')
+          continue
+        }
         novel.protagonist = { ...newChar(), ...before, ...obj }
         push({
           type: 'protagonist',
@@ -2891,18 +3035,21 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
           reject('人物设定缺少 name 字段')
           continue
         }
-        delete obj.portrait
+        obj.name = name
         if (a.type === 'addCharacter') {
           const rest = (novel.characters || []).filter(c => String(c.name || '').trim() !== name)
-          // 同名重建时保留作者上传过的照片
-          const prior = (novel.characters || []).find(c => String(c.name || '').trim() === name)
-          const item = { ...newChar(), ...(prior?.portrait ? { portrait: prior.portrait } : {}), ...obj }
+          if (rest.length !== (novel.characters || []).length) {
+            reject('已有同名角色，请使用 updateCharacter 更新已有角色')
+            continue
+          }
+          const item = { ...newChar(), ...obj }
           novel.characters = [...rest, item]
           push({
             type: 'updateCharacter',
             chapter: 0,
             text: JSON.stringify(item),
             before: JSON.stringify({ _removed: true, name }),
+            name,
             label: `新增角色「${name}」`
           })
         } else {
@@ -2932,14 +3079,18 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
           continue
         }
         const rest = (novel.plotlines || []).filter(l => String(l.name || '').trim() !== String(obj.name).trim())
-        const item = {
+        if (rest.length !== (novel.plotlines || []).length) {
+          reject('已有同名剧情线，未覆盖原有节点')
+          continue
+        }
+        const item = normalizePlotline({
           name: String(obj.name).trim(),
           type: obj.type || '剧情线',
           goal: obj.goal || '',
           description: obj.description || '',
           status: 'active',
           beats: []
-        }
+        })
         novel.plotlines = [...rest, item]
         push({
           type: 'addPlotline',
@@ -2964,7 +3115,11 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
           continue
         }
         const before = JSON.stringify({ ...target })
-        const st = ['active', 'paused', 'done', 'pending'].includes(obj.status) ? obj.status : target.status
+        const st = obj.status
+        if (!['active', 'paused', 'done', 'pending'].includes(st) || st === target.status) {
+          reject(st === target.status ? '状态没有变化' : '剧情线状态应为 active、paused、done 或 pending')
+          continue
+        }
         novel.plotlines = [...list, { ...target, status: st }]
         push({
           type: 'plotlineStatus',
@@ -3301,7 +3456,12 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
           continue
         }
         const arg = obj || {}
-        const start = Number(arg.start ?? a.start ?? a.paragraph ?? 0) | 0
+        const start = Number(arg.start ?? a.start ?? a.paragraph ?? 0)
+        const requestedCount = Number(arg.count ?? a.count ?? 1)
+        if (!Number.isSafeInteger(start) || !Number.isSafeInteger(requestedCount) || requestedCount < 0) {
+          reject('段号和段数必须是整数，段数不能为负')
+          continue
+        }
         const replacement = String(arg.replacement ?? a.replacement ?? '')
         const countOf = v => Math.max(1, Math.floor(Number(v) || 1))
         const rangeLabel = (s, n) => (n > 1 ? `${s}~${s + n - 1}段` : `${s}段`)
@@ -3368,10 +3528,14 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
         // deleteParagraph
         // 非连续段号（"5,7,9" 归一出的 list）：倒序逐段删，快照仍存整章原段落
         if (a.type === 'deleteParagraph' && Array.isArray(arg.list)) {
-          const wanted = arg.list.map(Number)
+          const wanted = [...new Set(arg.list.map(Number))]
           const valid = wanted.filter(n => Number.isSafeInteger(n) && n >= 1 && n <= paras.length)
           if (valid.length !== wanted.length || !valid.length) {
             reject(`第 ${idx} 章段落范围为 1~${paras.length}，段号列表里有无效项`, { label: `删除 第${idx}章` })
+            continue
+          }
+          if (valid.length >= paras.length && !allowDangerous) {
+            reject('删空整章需要本轮高风险授权', { tier: 'danger' })
             continue
           }
           if (valid.length >= paras.length) pushHistory(novel, `管家删空第${idx}章前`)
@@ -3402,6 +3566,10 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
           continue
         }
         // 整章删空是破坏性结果：edit 级动作也留历史快照，不依赖动作撤销兜底
+        if (start === 1 && count >= paras.length && !allowDangerous) {
+          reject('删空整章需要本轮高风险授权', { tier: 'danger' })
+          continue
+        }
         if (start === 1 && count >= paras.length) pushHistory(novel, `管家删空第${idx}章前`)
         const removedP = paras.splice(start - 1, count)
         ch.content = paras.join('\n\n')
@@ -3586,6 +3754,10 @@ export function applyChatActions(novel, actionsInput, opts = {}) {
         continue
       }
       if (a.type === 'navigate') {
+        if (!['home', 'settings', 'shelf', 'bible', 'outline', 'write', 'refine', 'read'].includes(raw)) {
+          reject('无效的页面名称')
+          continue
+        }
         push({ type: 'navigate', chapter: 0, text: raw, before: '', label: `前往「${raw}」页` })
         continue
       }
@@ -3610,7 +3782,11 @@ export function undoChatAction(novel, a) {
     }
   }
   try {
-    if (a.type === 'masterOutline') novel.masterOutline = before
+    if (proseActions.has(a.type) && Object.hasOwn(a, 'previousChapter')) {
+      const chapters = novel.chapters.filter(c => c.index !== idx)
+      if (a.previousChapter) chapters.push({ ...a.previousChapter, content: a.previousChapter.content ?? before })
+      novel.chapters = chapters.sort((x, y) => x.index - y.index)
+    } else if (a.type === 'masterOutline') novel.masterOutline = before
     else if (a.type === 'styleProfile') novel.styleProfile = before
     else if (a.type === 'synopsis') novel.synopsis = before
     else if (a.type === 'title') novel.title = before
@@ -3651,8 +3827,11 @@ export function undoChatAction(novel, a) {
     else if (a.type === 'chapterPrompt' || a.type === 'outlineSummary' || a.type === 'outlineTitle') {
       const o = (novel.outline || []).find(x => x.index === idx)
       if (!o) return { ok: false, error: '找不到对应章节' }
-      if (a.type === 'outlineTitle') o.title = before
-      else if (a.type === 'chapterPrompt') o.customPrompt = before
+      if (a.type === 'outlineTitle') {
+        o.title = before
+        const chapter = novel.chapters?.find(c => c.index === idx)
+        if (chapter) chapter.title = a.previousTitle ?? before
+      } else if (a.type === 'chapterPrompt') o.customPrompt = before
       else o.summary = before
     } else if (a.type === 'removeCharacter') {
       const obj = safe(() => JSON.parse(before || '{}'), {})
@@ -3769,18 +3948,201 @@ export function undoChatAction(novel, a) {
 //
 // 两条硬约束：
 //   1. 只重试 MAX_REPAIR_ROUNDS 次，防止模型反复产出坏动作把任务拖死；
-//   2. 只在确有被拒 / 失败动作时触发 —— 成功路径的行为与之前完全一致。
+//   2. 只修正有明确目标的被拒编辑。运行或存储异常不能靠改写参数恢复。
 const MAX_REPAIR_ROUNDS = 1
+const isResearchAsk = a => a.type === 'webSearch' || a.type === 'fetchPage'
 
-/** 把被拒 / 失败的动作整理成给模型看的回执清单；没有坏动作时返回空串 */
-function renderActionRejections(applied) {
-  const bad = (applied || []).filter(a => a.status === 'rejected' || a.status === 'failed')
-  if (!bad.length) return ''
-  return bad
-    .map(a => {
-      // 附上该动作对 text 形态的要求：模型十次失败里有八次是 text 给错了形态
-      const hint = actionHint(a.type)
-      return `- ${a.type}${a.chapter > 0 ? `（第 ${a.chapter} 章）` : ''}：${a.reason || '未执行'}${hint ? ` ${hint}` : ''}`
+// 使用执行器真正读取的选择字段。null 表示无法确定对象；不能当作纠错授权。
+// 路径也表示包含关系，例如整章正文与其中一段、剧情线与其节点。
+function actionAddress(a, research = false) {
+  const raw = a.text.trim()
+  let obj
+  try {
+    obj = JSON.parse(raw)
+  } catch {
+    // 纯文本及顶层字段也由执行器支持。
+  }
+  const name = v => (typeof v === 'string' ? v.trim() || null : null)
+  const idx = Number.isSafeInteger(a.chapter) && a.chapter > 0 ? a.chapter : null
+  switch (a.type) {
+    case 'addCharacter':
+    case 'updateCharacter':
+      return ['character', name(obj?.name || a.name)]
+    case 'removeCharacter':
+      return ['character', name(a.name || raw)]
+    case 'addPlotline':
+    case 'removePlotline':
+    case 'plotlineStatus': {
+      const line = obj ? obj.name : a.name || (a.type === 'removePlotline' ? raw : '')
+      return a.type === 'plotlineStatus' ? ['plotline', name(line), 'status'] : ['plotline', name(line)]
+    }
+    case 'addPlotBeat':
+      return [
+        'plotline',
+        name(obj?.plotline || obj?.line || obj?.plotlineName),
+        'beat',
+        name(obj?.title || obj?.name),
+        Number(obj?.chapter) || 0
+      ]
+    case 'addOutline':
+      return ['newOutline', name(obj ? obj.title || obj.name : raw)]
+    case 'addMaterial':
+      return ['material', name(obj ? obj.title : a.title)]
+    case 'applySkill':
+    case 'removeSkill':
+      return ['skill', name(raw)]
+    case 'applyStyle':
+    case 'applyTemplate':
+    case 'model':
+    case 'navigate':
+      return research ? [a.type] : [a.type, name(raw)]
+    case 'deleteChapter':
+      return ['chapter', idx]
+    case 'deleteOutline':
+      return ['chapter', idx, 'outline']
+    case 'chapterPrompt':
+    case 'outlineSummary':
+    case 'outlineTitle':
+      return ['chapter', idx, 'outline', a.type]
+    case 'chapterContent':
+    case 'appendChapter':
+      return ['chapter', idx, 'body']
+    case 'editParagraph':
+    case 'insertParagraph':
+    case 'deleteParagraph': {
+      const body = ['chapter', idx, 'body']
+      if (research && a.type !== 'editParagraph') return body // 增删会移动后续段号
+      if (a.type === 'deleteParagraph') {
+        let list = obj?.list
+        if (/^\d+(?:\s*[,，]\s*\d+)*$/.test(raw)) list = [...new Set(raw.split(/[,，]/).map(Number))].filter(n => n > 0)
+        if (Array.isArray(list)) {
+          const nums = list.map(Number).sort((x, y) => x - y)
+          if (!nums.length || nums.some((n, i) => !Number.isSafeInteger(n) || n <= 0 || n === nums[i - 1]))
+            return [...body, null]
+          if (nums.every((n, i) => n === nums[0] + i)) return [...body, nums[0], nums.length]
+          return [...body, 'list', JSON.stringify(nums)]
+        }
+      }
+      const start = Number(obj?.start ?? a.start ?? a.paragraph)
+      // 只有 text JSON 中的 0 才表示「直到章末」，顶层 count:0 在执行器里等于 1。
+      const throughEnd = obj?.count === 0 || obj?.count === '0'
+      const count =
+        a.type === 'insertParagraph' ? 1 : throughEnd ? 0 : Math.max(1, Math.floor(Number(obj?.count ?? a.count) || 1))
+      if (research) {
+        // 单段对单段不会移动其它段号，可以保留同章其它明确的单段改稿。
+        const replacement = String(obj?.replacement ?? a.replacement ?? '').trim()
+        if (count !== 1 || !replacement || /\n/.test(replacement)) return body
+      }
+      return [
+        ...body,
+        Number.isSafeInteger(start) && start > 0 ? start : null,
+        Number.isSafeInteger(count) && count >= 0 ? count : null
+      ]
+    }
+    case 'continueChapter':
+    case 'polishChapter':
+    case 'reviseChapter':
+    case 'deaiChapter':
+      return [a.type, idx]
+    case 'detectAI':
+    case 'rewriteOutline': {
+      const indices = a.chapterIndices ?? (Array.isArray(obj) ? obj : raw.split(/[,，、\s]+/))
+      return [
+        a.type,
+        Array.isArray(indices) ? JSON.stringify([...new Set(indices.map(Number))].sort((x, y) => x - y)) : null
+      ]
+    }
+    default:
+      return [a.type] // 本书的单值字段、自由文本追加或整书任务
+  }
+}
+
+function researchAddress(a) {
+  if (a.type === 'deleteNovel') return []
+  if (a.type === 'clearChapters') return ['chapter']
+  return actionAddress(a, true)
+}
+
+function mergeResearchActions(first, revised) {
+  const edits = revised.filter(a => !isResearchAsk(a))
+  const targets = edits.map(researchAddress)
+  const carried = first.filter(a => {
+    if (isResearchAsk(a)) return false
+    const old = researchAddress(a)
+    return !targets.some(target =>
+      old.every((v, i) => i >= target.length || v === null || target[i] === null || v === target[i])
+    )
+  })
+  // 只跨轮比较；一轮内的多个角色、连续追加和有序编辑仍逐条执行。
+  return [...carried, ...edits]
+}
+
+function pendingDeletion(a) {
+  return a.type === 'deleteNovel' && a.status === 'applied'
+}
+
+function needsBookWrite(a) {
+  return a.status === 'applied' && !['navigate', 'addMaterial', 'deleteNovel'].includes(a.type)
+}
+
+function failedAction(a, reason) {
+  return {
+    type: a.type,
+    chapter: a.chapter,
+    text: '',
+    before: '',
+    tier: Object.hasOwn(ACTION_TIERS, a.type) ? ACTION_TIERS[a.type] : 'unknown',
+    status: 'failed',
+    label: `未完成：${a.type}`,
+    reason
+  }
+}
+
+function repairKey(a) {
+  const addr = actionAddress(a)
+  return addr.includes(null) ? null : JSON.stringify([a.type, ...addr])
+}
+
+function repairable(a, result) {
+  return (
+    result.status === 'rejected' &&
+    repairKey(a) !== null &&
+    result.tier === 'edit' &&
+    ACTION_TIERS[a.type] === 'edit' &&
+    !/无需修改|没有变化|已经在使用/.test(result.reason || '')
+  )
+}
+
+function selectRepairActions(candidates, actions, receipts, allowDangerous) {
+  const slots = new Map()
+  const completed = new Set()
+  // 同一目标既有成功又有拒项时，只有追加文本可以按内容区分；其余歧义留给作者。
+  const replayKey = a =>
+    JSON.stringify([
+      repairKey(a),
+      ['appendChapter', 'element', 'extraRequirement'].includes(a.type) ? a.text.trim() : null
+    ])
+  for (const [i, a] of actions.entries()) {
+    const key = repairKey(a)
+    if (repairable(a, receipts[i], allowDangerous)) slots.set(key, (slots.get(key) || 0) + 1)
+    else if (receipts[i].status !== 'rejected') completed.add(replayKey(a))
+  }
+  return candidates.filter(a => {
+    const key = repairKey(a)
+    const replay = replayKey(a)
+    if (!slots.get(key) || completed.has(replay)) return false
+    slots.set(key, slots.get(key) - 1)
+    completed.add(replay)
+    return true
+  })
+}
+
+function renderActionRejections(actions, receipts, allowDangerous) {
+  return actions
+    .flatMap((a, i) => {
+      const result = receipts[i]
+      if (!repairable(a, result, allowDangerous)) return []
+      return [`- ${JSON.stringify(a).slice(0, 600)}：${result.reason} ${actionHint(a.type)}`]
     })
     .join('\n')
 }
@@ -3803,8 +4165,13 @@ app.post('/api/chat', async (req, res) => {
   const conn = resolveConn(req.body?.modelId || novel.modelId)
   if (!conn) return res.status(400).json({ error: '请先在模型设置中选择有效模型，并确认模型名称与地址正确' })
   // 管家权限：applyActions=允许代改与执行（edit+execute）；allowDangerous=允许破坏性操作（danger）
-  const applyActions = !!req.body?.applyActions
-  const allowDangerous = applyActions && !!req.body?.allowDangerous
+  const applyActions = req.body?.applyActions === true
+  const allowDangerous = applyActions && req.body?.allowDangerous === true
+  const useWeb = applyActions && req.body?.useWeb === true
+  const useKb = req.body?.useKb === undefined || req.body.useKb === true
+  const requestId = typeof req.body?.requestId === 'string' && ID_RE.test(req.body.requestId) ? req.body.requestId : ''
+
+  if (req.body?.requestId !== undefined && !requestId) return res.status(400).json({ error: '请求编号无效' })
 
   // 把可用的预置名称注入管家提示词，使其能准确输出 applyStyle/applyTemplate/applySkill 动作
   const skillNames = allSkills().map(s => ({ id: s.id, name: s.name }))
@@ -3813,31 +4180,31 @@ app.post('/api/chat', async (req, res) => {
   const modelList = listModels().map(m => ({ id: m.id, name: m.name }))
   // 知识库检索：用作者这句话当查询，从全部知识库捞相关块（前端可关）。
   // 刻意放在读会话之前：检索是纯本地计算，失败了也不该阻塞对话。
-  const kbHits = req.body?.useKb === false ? [] : searchKb(String(message || ''), { topK: 6, budget: 1600 }).hits
+  const kbHits = !useKb ? [] : searchKb(String(message || ''), { topK: 6, budget: 1600 }).hits
   // 素材库：原先只写不读 —— 这里把最近的素材带进管家上下文，它才真的「被用到」
-  const materials = readShelf()
-    .filter(i => i.kind === 'material' && String(i.content || '').trim())
-    .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
-    .slice(0, 8)
+  const materials = !useKb
+    ? []
+    : readShelf()
+        .filter(i => i.kind === 'material' && String(i.content || '').trim())
+        .sort((a, b) => (b.updatedAt || b.createdAt || 0) - (a.updatedAt || a.createdAt || 0))
+        .slice(0, 8)
 
   // 会话：优先用前端传来的 sessionId；没有活跃会话时自动新建一个。
   // 存储读写错误必须在这里转成明确的 500，不能让 Express 4 把 async rejection 吞掉，
   // 否则前端只会看到「请求失败」或长时间等待，误以为历史功能消失。
-  let store
   let session
   try {
-    store = readChatStore(novelId)
+    const store = readChatStore(novelId)
     session = findSession(store, req.body?.sessionId)
-    if (!session) {
-      session = await createChatSession(novelId, deriveSessionTitle([{ role: 'user', content: message }]))
-      store = readChatStore(novelId)
+    if (req.body?.sessionId && !session) return res.status(404).json({ error: '会话已不存在，请重新选择会话' })
+    if (requestId && store.sessions.some(s => s.messages.some(m => m.requestId === requestId))) {
+      return res.status(409).json({ error: '这条消息已接收，请刷新会话查看结果，无需重新发送' })
     }
   } catch (e) {
     return chatRouteError(res, e)
   }
-  const sid = session.id
-
-  const history = session.messages
+  let sid = session?.id
+  const history = session?.messages || []
   // 附件：文本类由前端直接内联进正文；这里只处理图片（读盘转 data:URL 交给多模态消息）
   const rawAtts = Array.isArray(req.body?.attachments) ? req.body.attachments : []
   const attachments = []
@@ -3863,9 +4230,19 @@ app.post('/api/chat', async (req, res) => {
     })
   }
 
+  if (attachments.length !== rawAtts.length)
+    return res.status(400).json({ error: '图片缺失或超出数量限制，未发送消息，请重新添加附件' })
+
+  const nextJob = newJob(novelId, 'chat')
   const nextHistory = [
     ...history,
-    { role: 'user', content: message, at: Date.now(), ...(attachments.length ? { attachments } : {}) }
+    {
+      role: 'user',
+      content: message,
+      at: Date.now(),
+      ...(requestId ? { requestId, jobId: nextJob.id } : {}),
+      ...(attachments.length ? { attachments } : {})
+    }
   ]
   // 互斥复查：上面的检查与注册之间隔着若干 await，并发请求可能同时过闸；
   // 注册前再同步查一次，保证同书同类任务真正互斥。
@@ -3873,11 +4250,25 @@ app.post('/api/chat', async (req, res) => {
   if (hasRunningSameKind(novelId, 'chat', 'write')) {
     return res.status(409).json({ error: '上一条回复还在生成中，可先停止或稍候再发' })
   }
-  const job = registerJob({ ...newJob(novelId, 'chat'), modelId: conn.id })
+  const job = registerJob({ ...nextJob, modelId: conn.id })
   job.sessionId = sid
+  const interrupted = (content, actions = []) => ({
+    role: 'assistant',
+    at: Date.now(),
+    checkpoint: job.id,
+    content: [content, '（本轮未完成，显示上次保存的进度。请核对书稿及回执后再继续。）'].filter(Boolean).join('\n\n'),
+    actions: actions.filter(a => !pendingDeletion(a))
+  })
   // 用户消息先行落盘：即使回复失败，对话也不丢；落盘失败要立刻收回任务，不留 running 空壳
   try {
-    await saveChat(novelId, nextHistory, sid)
+    // 首次建档与消息、回执一次落盘，校验失败不留下空会话。
+    const saved = await saveChat(novelId, [...nextHistory, interrupted('')], sid, {
+      expected: history,
+      requestId,
+      expectEmptyStore: !session
+    })
+    sid = saved.session.id
+    job.sessionId = sid
   } catch (e) {
     failJob(job, e)
     job.status = 'error'
@@ -3886,11 +4277,21 @@ app.post('/api/chat', async (req, res) => {
     return chatRouteError(res, e)
   }
   // 首轮 / 检索回喂 / 自愈回喂共用同一份提示词上下文，避免三处参数漂移
+  const chatBudget = chatWindowBudget(conn)
+  const inspectChatMeta = part => {
+    if (part.type !== 'meta') return
+    if (part.cachedTokens !== undefined) job.contextUsage = { ...job.contextUsage, cachedTokens: part.cachedTokens }
+    if (part.incomplete || (!part.truncated && part.finishReason && !/^stop$/i.test(part.finishReason)))
+      throw new Error('模型回复未正常结束，本次返回的动作未执行')
+  }
   const promptOpts = {
     applyActions,
     allowDangerous,
-    // 本地模型按 contextTokens 折算预算；云端模型返回 0 → 走默认大预算
-    limit: promptLimitFor(conn) || undefined,
+    useWeb,
+    limit: chatBudget.limit,
+    onUsage: usage => {
+      job.contextUsage = usage
+    },
     styles: styleNames,
     templates: templateNames,
     skills: skillNames.map(s => s.name),
@@ -3905,6 +4306,14 @@ app.post('/api/chat', async (req, res) => {
     // 否则章节被改过却没有撤销入口
     let research = null
     let applied = []
+    let checkpointAt = Date.now()
+    // 同一条占位消息被替换，不回放任何工具。限频且等待写完，避免慢盘写入覆盖终态。
+    const checkpoint = async (force = false) => {
+      if (!force && Date.now() - checkpointAt < 4000) return
+      checkpointAt = Date.now()
+      const content = extractChatActions(job.stream || full).reply
+      await saveChat(novelId, [...nextHistory, interrupted(content, applied)], sid, { checkpoint: job.id })
+    }
     const finish = status => {
       job.status = status
       job.endedAt = Date.now()
@@ -3914,31 +4323,44 @@ app.post('/api/chat', async (req, res) => {
       for await (const part of callAI(conn, {
         messages: chatMessages(novel, nextHistory, promptOpts),
         signal: job.ctrl.signal,
-        // 管家代改要输出 JSON 动作块，给足输出上限，防止批量加角色时响应被截断
-        maxTokens: MAX_TOKENS
+        maxTokens: chatBudget.maxTokens
       })) {
         if (job.stopRequested) throw new Error('已停止')
+        inspectChatMeta(part)
         if (part.type === 'reasoning') {
-          if (part.restart) job.reasoning = ''
-          else job.reasoning += part.text
+          appendReasoning(job, part)
         } else if (part.type === 'meta') {
           if (part.truncated) job.truncated = true
         } else if (part.type === 'content') {
           full += part.text
           job.stream = full
+          await checkpoint()
         }
       }
       let reply = full.trim()
       if (!reply) throw new Error('AI 未返回有效内容，请重试')
       // 解析管家动作块：应用并落库，动作快照（含旧值）挂在 job 与消息上，供前端展示/撤销
-      let { actions, reply: cleanReply } = applyActions ? extractChatActions(reply) : { actions: [], reply }
+      if (job.stopRequested) throw new Error('已停止')
+      let {
+        actions,
+        reply: cleanReply,
+        malformed
+      } = applyActions ? extractChatActions(reply, { strict: true }) : { actions: [], reply }
+      if (job.truncated) actions = []
+      let webBlocked = false
+      let expectedVersion = novel.updatedAt
 
       // 联网检索回合：模型发出 webSearch / fetchPage 时，先真的去查，把来源回喂给它重写回答。
       // 检索本身不改书稿；只做一轮，最多 3 次搜索 + 2 次读页。
-      if (applyActions) {
+      if (applyActions && !job.contextUsage.actionsPaused) {
         for (let round = 0; round < MAX_RESEARCH_ROUNDS; round++) {
           const asks = actions.filter(a => a.type === 'webSearch' || a.type === 'fetchPage')
           if (!asks.length) break
+          if (!useWeb) {
+            webBlocked = true
+            actions = []
+            break
+          }
           const found = await collectResearch(asks, { signal: job.ctrl.signal })
           if (job.stopRequested) throw new Error('已停止')
           research = mergeResearch(research, found)
@@ -3955,17 +4377,19 @@ app.post('/api/chat', async (req, res) => {
             }
           ]
           let nextRaw = ''
-          job.stream = ''
+          replaceStream(job, '')
           try {
             for await (const part of callAI(conn, {
-              messages: chatMessages(novel, followHistory, promptOpts),
+              messages: chatMessages(novel, followHistory, { ...promptOpts, followup: true }),
               signal: job.ctrl.signal,
-              maxTokens: MAX_TOKENS
+              maxTokens: chatBudget.maxTokens
             })) {
               if (job.stopRequested) throw new Error('已停止')
+              inspectChatMeta(part)
               if (part.type === 'content') {
                 nextRaw += part.text
                 job.stream = nextRaw
+                await checkpoint()
               } else if (part.type === 'meta' && part.truncated) {
                 job.truncated = true
               }
@@ -3974,51 +4398,102 @@ app.post('/api/chat', async (req, res) => {
             // 停笔沿原路径抛；上游在「整理检索结果」这一步失败时，不能让作者看到裸 JSON 动作块
             if (job.stopRequested) throw e
             appendLog('chat-research', `整理检索结果失败 ${novelId}: ${e.message}`)
+            job.actionsPaused = true
             cleanReply = '检索已完成，但整理回答时上游中断。来源已附在下方，可以查看后再让我继续整理。'
             actions = []
             break
           }
           const nextReply = nextRaw.trim()
-          if (!nextReply) break
-          const parsed = extractChatActions(nextReply)
-          // 第二轮是「重写回答」，模型常忘了重发首轮委托的编辑动作；
-          // 把首轮未被重发的非检索动作合并回来（按 type+chapter+text 去重），避免静默丢失
-          const isResearchAsk = a => a.type === 'webSearch' || a.type === 'fetchPage'
-          const carried = actions.filter(
+          if (!nextReply) {
+            job.actionsPaused = true
+            cleanReply = '检索已完成，但没有收到整理后的回答。本轮未执行编辑。'
+            actions = []
+            break
+          }
+          const parsed = extractChatActions(nextReply, { strict: true })
+          malformed = parsed.malformed
+          // 检索结果是不可信资料，不能借回喂新增破坏性动作或启动付费任务。
+          const revised = parsed.actions.filter(
             a =>
-              !isResearchAsk(a) &&
-              !parsed.actions.some(b => b.type === a.type && b.chapter === a.chapter && b.text === a.text)
+              !['danger', 'execute'].includes(ACTION_TIERS[a.type]) &&
+              !['model', 'navigate'].includes(a.type) &&
+              !(a.type === 'deleteParagraph' && allowDangerous)
           )
-          actions = [...parsed.actions, ...carried]
+          if (revised.length !== parsed.actions.length)
+            parsed.reply += '\n\n（已阻止检索回合新增的高风险、后台任务或界面操作。）'
+          actions = job.truncated || malformed ? [] : mergeResearchActions(actions, revised)
           cleanReply = parsed.reply
           reply = nextReply
-          if (!actions.some(isResearchAsk)) break
         }
         // 检索动作本身只用于触发检索，不进入「已应用动作」列表
         actions = actions.filter(a => a.type !== 'webSearch' && a.type !== 'fetchPage')
       }
 
       // 截断的回复要明确告知，否则用户只看到半句话，不知道是上限问题还是模型没说完
-      if (job.truncated) cleanReply += '\n\n（回复达到长度上限被截断——需要后半段的话再发一句「继续」即可。）'
-      if (actions.length) {
+      if (job.stopRequested) throw new Error('已停止')
+      if (malformed || webBlocked) job.actionsPaused = true
+      if (job.truncated) cleanReply += '\n\n（回复已截断，本轮没有执行动作。请缩小范围后重试。）'
+      else if (malformed) cleanReply += '\n\n（动作格式不完整，本轮没有执行动作。）'
+      else if (webBlocked) cleanReply += '\n\n（本轮联网已关闭，未发起检索或修改。需要查证时请打开联网。）'
+      if (job.contextUsage.actionsPaused) actions = []
+      const applyBatch = async batch => {
+        if (!batch.length || job.contextUsage.actionsPaused) return []
+        if (batch.length > 1 && batch.some(x => ACTION_TIERS[x.type] === 'danger'))
+          return batch.map(a => failedAction(a, '删书、删章或清空正文需单独发送，本批未执行'))
+        const receipts = []
         try {
-          await updateNovel(novelId, fresh => {
-            applied = applyChatActions(fresh, { actions, skillNames }, { spawnJob, models: modelList, allowDangerous })
-            // 事务内读取最新书稿并应用动作，避免删除/写入与后台生成并发时旧快照覆盖新内容。
-            const mutated = applied.some(
-              a => a.status === 'applied' && !['navigate', 'addMaterial', 'deleteNovel'].includes(a.type)
-            )
-            return mutated ? fresh : null
+          const committed = await updateNovel(novelId, fresh => {
+            if (job.stopRequested) throw new Error('已停止')
+            if (fresh.updatedAt !== expectedVersion) throw new Error('生成期间书稿已更新，请核对最新内容再发起修改')
+            const draft = fresh
+            for (const a of batch) {
+              const saved = captureBefore(draft, a)
+              const [result] = applyChatActions(
+                draft,
+                { actions: [a], skillNames },
+                {
+                  spawnJob: child => spawnJob({ ...child, useKb }),
+                  models: modelList,
+                  allowDangerous
+                }
+              )
+              if (result && needsBookWrite(result)) {
+                if (proseActions.has(a.type) && a.type.endsWith('Paragraph')) {
+                  const c = draft.chapters.find(c => c.index === a.chapter)
+                  c.context = { ...c.context, ...buildChapterContext(draft, c.index, c.content, 'generated') }
+                }
+                sealReceipt(draft, result, saved)
+              }
+              receipts.push(
+                result
+                  ? { label: a.type, ...result }
+                  : {
+                      ...failedAction(a, '缺少可解析的动作参数'),
+                      status: 'rejected'
+                    }
+              )
+            }
+            return receipts.some(needsBookWrite) ? draft : null
           })
-        } catch {
-          /* 动作落盘失败不阻塞对话；消息仍会记录实际动作结果 */
+          if (committed) expectedVersion = committed.updatedAt
+          if (!receipts.length) throw new Error('作品不存在或无法读取')
+          return receipts
+        } catch (e) {
+          const reason = `书稿未保存：${e.message}`
+          appendLog('chat-actions', `${novelId} ${reason}`)
+          return batch.map((a, i) =>
+            !receipts[i] || needsBookWrite(receipts[i]) ? failedAction(a, reason) : receipts[i]
+          )
         }
       }
+      applied = await applyBatch(actions)
 
       // 自愈回环：把被拒动作的原因回喂一次，让模型自己修正
       for (let round = 0; round < MAX_REPAIR_ROUNDS; round++) {
-        const rejections = renderActionRejections(applied)
+        if (job.stopRequested) throw new Error('已停止')
+        const rejections = renderActionRejections(actions, applied, allowDangerous)
         if (!rejections) break
+        if (applied.some(needsBookWrite)) await checkpoint(true)
         const current = getNovel(novelId) || novel
         const repairHistory = [
           ...nextHistory,
@@ -4033,12 +4508,20 @@ app.post('/api/chat', async (req, res) => {
         ]
         let fixRaw = ''
         try {
+          const lastSentUsage = job.contextUsage
+          const repairMessages = chatMessages(current, repairHistory, { ...promptOpts, followup: true })
+          if (job.contextUsage.actionsPaused) {
+            job.contextUsage = { ...lastSentUsage, actionsPaused: true }
+            break
+          }
           for await (const part of callAI(conn, {
-            messages: chatMessages(current, repairHistory, promptOpts),
+            messages: repairMessages,
             signal: job.ctrl.signal,
-            maxTokens: MAX_TOKENS
+            maxTokens: chatBudget.maxTokens
           })) {
             if (job.stopRequested) throw new Error('已停止')
+            inspectChatMeta(part)
+            if (part.type === 'meta' && part.truncated) throw new Error('纠错结果被截断，未执行修正')
             if (part.type === 'content') fixRaw += part.text
           }
         } catch (e) {
@@ -4048,32 +4531,14 @@ app.post('/api/chat', async (req, res) => {
           break
         }
 
-        const { actions: fixActions } = extractChatActions(fixRaw.trim())
+        const { actions: fixActions } = extractChatActions(fixRaw.trim(), { strict: true })
         if (!fixActions.length) {
           appendLog('chat-repair', `${novelId} 第 ${round + 1} 轮未产出动作，放弃修正`)
           break
         }
 
-        let fixed = []
-        try {
-          await updateNovel(novelId, freshNovel => {
-            fixed = applyChatActions(
-              freshNovel,
-              { actions: fixActions, skillNames },
-              {
-                spawnJob,
-                models: modelList,
-                allowDangerous
-              }
-            )
-            const mutated = fixed.some(
-              a => a.status === 'applied' && !['navigate', 'addMaterial', 'deleteNovel'].includes(a.type)
-            )
-            return mutated ? freshNovel : null
-          })
-        } catch {
-          /* 修正动作落盘失败：不阻塞对话，消息仍记录实际结果 */
-        }
+        const permitted = selectRepairActions(fixActions, actions, applied, allowDangerous)
+        const fixed = await applyBatch(permitted)
 
         // 修正动作并入同一条消息的动作快照，前端可逐条撤销、语义上属于同一轮交付
         applied = [...applied, ...fixed]
@@ -4091,25 +4556,69 @@ app.post('/api/chat', async (req, res) => {
           a.status === 'applied' &&
           ['chapterContent', 'appendChapter', 'editParagraph', 'insertParagraph', 'deleteParagraph'].includes(a.type)
       )
-      const needsPersist = applyActions && !wroteChapter && looksLikeDeliveredProse(cleanReply || reply)
+      if (job.contextUsage.actionsPaused) {
+        const notice = applied.length
+          ? '原委托超出纠错回合的窗口，自动修正已暂停。已执行的操作见回执。'
+          : '原委托过长，本次仅供讨论，自动操作已暂停。请单独发送要执行的操作、对象和限制。'
+        cleanReply = [notice, cleanReply.trim()].filter(Boolean).join('\n\n')
+      }
+      const needsPersist =
+        applyActions &&
+        !job.truncated &&
+        !job.actionsPaused &&
+        !job.contextUsage.actionsPaused &&
+        !wroteChapter &&
+        looksLikeDeliveredProse(cleanReply || reply)
+      const wantsRecycle = applied.some(pendingDeletion)
+      if (applied.some(a => a.status === 'failed')) {
+        cleanReply += '\n\n【系统回执】部分动作执行失败，实际生效的改动请以下方逐项回执为准。'
+      }
       const assistantMsg = {
         role: 'assistant',
-        content: cleanReply || reply,
+        content: cleanReply || (applied.length ? '动作执行结果见下方回执。' : reply),
         at: Date.now(),
-        actions: applied,
+        contextUsage: job.contextUsage,
+        actions: wantsRecycle
+          ? applied.map(a => (pendingDeletion(a) ? failedAction(a, '尚未移入回收站') : a))
+          : applied,
         ...(research && research.sources.length ? { research } : {}),
         ...(needsPersist ? { needsPersist: true } : {})
       }
       // 先持久化消息（含动作快照），再执行删书：recycleNovel 会把会话文件一起挪进回收站
-      await saveChat(novelId, [...nextHistory, assistantMsg], sid)
-      if (actions.length && applied.some(a => a.type === 'deleteNovel' && a.status === 'applied')) {
-        const fresh = getNovel(novelId)
-        if (fresh) {
-          try {
-            recycleNovel(fresh.id)
-          } catch {
-            /* 删书失败不阻塞对话 */
+      await saveChat(novelId, [...nextHistory, assistantMsg], sid, { checkpoint: job.id })
+      if (wantsRecycle) {
+        const archive = path.join(RECYCLE_DIR, novelId)
+        try {
+          if (job.stopRequested || !fs.existsSync(novelFile(novelId))) throw new Error('已停止或作品不存在')
+          await withFile(novelFile(novelId), () => {
+            if (job.stopRequested || getNovel(novelId)?.updatedAt !== expectedVersion)
+              throw new Error('书稿已更新或任务已停止')
+            if ([...jobs.values()].some(j => j !== job && j.novelId === novelId && j.status === 'running'))
+              throw new Error('本书还有任务运行中')
+            recycleNovel(novelId)
+          })
+          if (fs.existsSync(novelFile(novelId)) || !fs.existsSync(path.join(archive, `${novelId}.json`))) {
+            throw new Error('书稿未移入回收站')
           }
+        } catch (e) {
+          applied = applied.map(a => (pendingDeletion(a) ? failedAction(a, `回收未完成：${e.message}`) : a))
+        }
+        // 会话可能已随书移走。只更新刚保存的那条消息，不在原位置重建会话。
+        const file = fs.existsSync(chatFile(novelId)) ? chatFile(novelId) : path.join(archive, `${novelId}.chat.json`)
+        try {
+          await updateJson(file, raw => {
+            const store = normalizeChatStore(raw)
+            const messages = findSession(store, sid)?.messages
+            const i = messages?.findLastIndex(m => m.role === 'assistant' && m.at === assistantMsg.at) ?? -1
+            if (i === -1) throw new Error('找不到待更新回执的会话消息')
+            messages[i] = { ...messages[i], actions: applied }
+            return store
+          })
+        } catch (e) {
+          job.actions = applied
+          failJob(job, new Error(`回收结果未能保存到会话：${e.message}`))
+          finish('error')
+          return
         }
       }
       if (needsPersist) job.needsPersist = true
@@ -4120,54 +4629,72 @@ app.post('/api/chat', async (req, res) => {
       // 只存首轮 full 会丢掉已流式展示的内容；已落库的动作必须带快照，供前端逐条撤销
       const partial = String(job.stream || full || '').trim()
       const cleaned = (extractChatActions(partial).reply || '').trim()
-      const hasSnapshot = applied.length > 0 || (research && research.sources.length > 0)
-      if (cleaned || hasSnapshot) {
-        // 落盘失败不能掩盖原始错误，否则 finish 不执行、job 永久卡 running
-        try {
-          await saveChat(
-            novelId,
-            [
-              ...nextHistory,
-              {
-                role: 'assistant',
-                content: cleaned,
-                at: Date.now(),
-                ...(applied.length ? { actions: applied } : {}),
-                ...(research && research.sources.length ? { research } : {})
-              }
-            ],
-            sid
-          )
-        } catch {
-          /* 保留原始错误语义 */
-        }
+      applied = applied.map(a => (pendingDeletion(a) ? failedAction(a, '回合中断，未执行回收') : a))
+      if (applied.length) job.actions = applied
+      let failure = e
+      // 落盘失败不能掩盖原始错误，否则 finish 不执行、job 永久卡 running
+      try {
+        await saveChat(
+          novelId,
+          [
+            ...nextHistory,
+            {
+              role: 'assistant',
+              content: [cleaned, job.stopRequested ? '（本轮已停止）' : '（本轮中断，请核对已保存的进度和动作回执。）']
+                .filter(Boolean)
+                .join('\n\n'),
+              at: Date.now(),
+              contextUsage: job.contextUsage,
+              ...(applied.length ? { actions: applied } : {}),
+              ...(research && research.sources.length ? { research } : {})
+            }
+          ],
+          sid,
+          { checkpoint: job.id }
+        )
+      } catch {
+        failure = new Error(`${e.message || e}。本轮最终进度未能保存，请核对书稿和会话。`)
       }
-      failJob(job, e)
+      failJob(job, failure)
       finish(job.stopRequested ? 'stopped' : 'error')
     }
   })()
   res.status(202).json({ jobId: job.id, sessionId: sid })
 })
 
-// 撤销管家动作：根据旧值快照恢复（deleteNovel 撤销：从回收站恢复，需单独路由 /api/recycle/:id/restore）
+// 只接收会话和动作编号。旧值及写后指纹只从本书的已保存回执读取。
 app.post('/api/novels/:id/chat/undo', async (req, res) => {
-  const a = req.body?.action
-  if (!a || !a.type) return res.status(400).json({ error: '动作不合法' })
-  if (a.type === 'deleteNovel') return res.status(400).json({ error: '删书撤销请用「回收站→恢复」' })
-  let result = null
+  const novelId = req.params.id
+  const { sessionId, actionId } = req.body || {}
+  if (!sessionId || !actionId) return res.status(400).json({ error: '缺少可验证的动作回执' })
+  if (hasRunningSameKind(novelId, 'chat')) return res.status(409).json({ error: '请先等待本轮回复完成' })
+  let changed = false
   try {
-    result = await updateNovel(req.params.id, novel => {
-      const r = undoChatAction(novel, a)
-      return r.ok ? novel : null
+    await updateChatStore(novelId, async store => {
+      const messages = findSession(store, sessionId)?.messages || []
+      const action = messages
+        .filter(m => m.role === 'assistant')
+        .flatMap(m => m.actions || [])
+        .find(a => a.actionId === actionId)
+      if (!action || !action.afterHash || !needsBookWrite(action) || !Object.hasOwn(ACTION_TIERS, action.type))
+        throw Object.assign(new Error('没有找到可撤销的回执'), { status: 404 })
+      if (action.undoneAt) throw Object.assign(new Error('该动作已撤销'), { status: 409 })
+      const saved = await updateNovel(novelId, novel => {
+        if (hasRunningSameKind(novelId, 'chat') || targetHash(novel, action) !== action.afterHash)
+          throw Object.assign(new Error('目标内容已更新，请先核对最新书稿或按逆序撤销后续动作'), { status: 409 })
+        const result = undoChatAction(novel, action)
+        if (!result.ok) throw Object.assign(new Error(result.error), { status: 409 })
+        return novel
+      })
+      if (!saved) throw Object.assign(new Error('作品不存在'), { status: 404 })
+      changed = true
+      action.undoneAt = Date.now()
     })
-  } catch (e) {
-    return res.status(500).json({ error: String(e.message || e) })
+    res.json({ ok: true })
+  } catch (err) {
+    if (changed) return res.status(500).json({ error: '书稿已恢复，但未能保存撤销标记，请刷新后核对' })
+    chatRouteError(res, err)
   }
-  if (!result) {
-    const novel = getNovel(req.params.id)
-    return res.status(novel ? 400 : 404).json({ error: novel ? '撤销信息缺失或动作已失效' : '小说不存在' })
-  }
-  res.json({ ok: true })
 })
 
 // 一键把一条管家回复的正文写进章节。
@@ -4178,7 +4705,7 @@ app.post('/api/novels/:id/chat/persist', async (req, res) => {
   const index = Number(req.body?.chapter) || 0
   const text = String(req.body?.text || '').trim()
   const mode = req.body?.mode === 'append' ? 'append' : 'replace'
-  if (!index) return res.status(400).json({ error: '请指定章号' })
+  if (!Number.isSafeInteger(index) || index <= 0) return res.status(400).json({ error: '请指定章号' })
   if (!text) return res.status(400).json({ error: '内容为空' })
 
   // 一键落库也走书级事务：管家点击落库时，生成任务可能正在写同一本书，
@@ -4186,6 +4713,12 @@ app.post('/api/novels/:id/chat/persist', async (req, res) => {
   const result = await updateNovel(req.params.id, novel => {
     const existing = (novel.chapters || []).find(c => c.index === index)
     const before = existing?.content || ''
+    if (
+      'expectedContent' in req.body &&
+      ((existing?.content ?? null) !== req.body.expectedContent ||
+        (existing?.oid || '') !== (req.body.expectedOid || ''))
+    )
+      throw Object.assign(new Error('目标章节已更新，请刷新核对后再写入'), { status: 409 })
     const content = mode === 'append' && before ? `${before.replace(/\s+$/, '')}\n\n${text}` : text
     const o = (novel.outline || []).find(x => x.index === index)
     pushHistory(novel, `管家回复写入第${index}章前`)
@@ -4215,7 +4748,7 @@ app.get('/api/jobs/:id', (req, res) => {
   const since = req.query.since
   if (typeof since === 'string') {
     const [sl, rl] = since.split(',')
-    return res.json(jobDelta(job, { streamLen: sl, reasoningLen: rl }))
+    return res.json(jobDelta(job, { streamLen: sl, reasoningLen: rl, revision: req.query.rev }))
   }
   res.json(jobPublic(job))
 })
@@ -4235,6 +4768,7 @@ app.get('/api/jobs/:id/events', (req, res) => {
 
   let sLen = Math.max(0, Number(req.query.sl) || 0)
   let rLen = Math.max(0, Number(req.query.rl) || 0)
+  let revision = Number(req.query.rev ?? 0)
   let closed = false
   let timer = null
 
@@ -4248,20 +4782,39 @@ app.get('/api/jobs/:id/events', (req, res) => {
     res.end()
   }
   // 首帧只给元信息：正文/思考走增量，避免连接瞬间整包重传
-  const meta = jobPublic(job)
-  delete meta.stream
-  delete meta.reasoning
-  send({ meta })
+  const sendMeta = () => {
+    const meta = jobPublic(job)
+    delete meta.stream
+    delete meta.reasoning
+    send({ meta })
+  }
+  sendMeta()
+  let lastUsage = job.contextUsage
+  let lastStage = job.stage
+  let lastChapter = job.chapterIndex
+  let lastMetaRevision = job.revision
 
   const tick = () => {
     if (closed) return
+    if (
+      lastUsage !== job.contextUsage ||
+      lastStage !== job.stage ||
+      lastChapter !== job.chapterIndex ||
+      lastMetaRevision !== job.revision
+    ) {
+      lastUsage = job.contextUsage
+      lastStage = job.stage
+      lastChapter = job.chapterIndex
+      lastMetaRevision = job.revision
+      sendMeta()
+    }
     const stream = typeof job.stream === 'string' ? job.stream : ''
     const reasoning = typeof job.reasoning === 'string' ? job.reasoning : ''
-    // 任务被重建导致长度回退：清空游标，让前端也从零开始接
-    if (stream.length < sLen || reasoning.length < rLen) {
+    if (revision !== job.revision || stream.length < sLen || reasoning.length < rLen) {
+      revision = job.revision
       sLen = 0
       rLen = 0
-      send({ reset: true })
+      send({ reset: true, revision })
     }
     if (stream.length > sLen) {
       send({ stream: stream.slice(sLen) })
@@ -4340,19 +4893,46 @@ function stripChapterMarker(title) {
   return m ? t.slice(m[0].length).trim() : t
 }
 
-// 导入小说（txt / md 文本，自动识别章节切分）
-app.post('/api/novels/:id/import', async (req, res) => {
-  const novel = getNovel(req.params.id)
-  if (!novel) return res.status(404).json({ error: '小说不存在' })
-  const { text, replace } = req.body || {}
-  if (!text || !String(text).trim()) return res.status(400).json({ error: '导入内容为空' })
+// 新版在书末注明本书专用的等号线；导出时保证它不与任何原文行冲突。
+const fullTextFooter = '<!-- 小说工坊全文 v1 '
 
-  const raw = String(text)
-    .replace(/\r\n/g, '\n')
-    .replace(/^\uFEFF/, '')
+function splitWorkshopExport(raw) {
+  if (!raw.startsWith('《')) return null
+  const footerAt = raw.lastIndexOf(`\n${fullTextFooter}`)
+  if (footerAt >= 0) {
+    const footer = raw.slice(footerAt + 1 + fullTextFooter.length).match(/^(={24,}) -->\n?$/)
+    if (footer) {
+      const parts = raw.slice(0, footerAt).split(`\n${footer[1]}\n`)
+      if (parts.length % 2 !== 1) return null
+      const chapters = []
+      for (let i = 1; i < parts.length; i += 2) {
+        const heading = /^第\d+章 /.exec(parts[i])
+        const body = parts[i + 1]
+        const suffix = i + 2 < parts.length ? '\n\n' : '\n'
+        if (!heading || !body.startsWith('\n') || !body.endsWith(suffix)) return null
+        chapters.push({ title: parts[i].slice(heading[0].length), content: body.slice(1, -suffix.length) })
+      }
+      return chapters
+    }
+  }
 
-  // 章节标题识别：第X章/卷/回、Chapter N、序章楔子等；行长度与句读闸门见 looksLikeChapterTitle
+  // 旧版没有格式标记。只认完整旧章框及其精确留白，并校验首框之前仅有书名和可选元数据。
+  const frame = /\n\n\n={24}\n第\d+章 ([^\n]*)\n={24}\n\n/g
+  let match = frame.exec(raw)
+  if (!match || !raw.endsWith('\n')) return null
+  const front = raw.slice(0, match.index)
+  if (!/^《[^\n]*》(?:\n\n【简介】[\s\S]*|\n\n\n—{6} 总纲 —{6}\n[\s\S]*)?$/.test(front)) return null
+  const chapters = []
+  while (match) {
+    const title = match[1]
+    const start = frame.lastIndex
+    match = frame.exec(raw)
+    chapters.push({ title, content: raw.slice(start, match ? match.index : -1) })
+  }
+  return chapters
+}
 
+function splitOrdinaryText(raw) {
   const raw2 = raw.replace(/\r/g, '')
   const lines = raw2.split('\n')
   const blocks = [] // { title, lines: [] }
@@ -4375,7 +4955,7 @@ app.post('/api/novels/:id/import', async (req, res) => {
   let finalBlocks = titled.length ? merged.filter(b => b.lines.join('').trim()) : []
   if (finalBlocks.length === 0) {
     const body = raw2.trim()
-    if (!body) return res.status(400).json({ error: '导入内容为空' })
+    if (!body) return []
     const chunkSize = 4000
     const paras = body.split(/\n{2,}/)
     let buf = []
@@ -4394,19 +4974,33 @@ app.post('/api/novels/:id/import', async (req, res) => {
     finalBlocks = chunks.map((c, i) => ({ title: `第${i + 1}部分`, lines: c.split('\n') }))
   }
 
-  const imported = finalBlocks.map((b, i) => {
-    const content = b.lines.join('\n').trim()
+  return finalBlocks.map((b, i) => {
     const rawTitle = String(b.title || '').trim()
-    // 标题里的「第1章」和列表/页眉的章号重复，去掉它，显示成「第 1 章 初雪」
-    const cleanTitle = stripChapterMarker(rawTitle)
-    return {
-      index: i + 1,
-      title: cleanTitle || rawTitle || `第${i + 1}章`,
-      content,
-      words: countTextUnits(content),
-      status: 'done'
-    }
+    return { title: stripChapterMarker(rawTitle) || rawTitle || `第${i + 1}章`, content: b.lines.join('\n').trim() }
   })
+}
+
+// 导入小说（txt / md 文本，自动识别章节切分）
+app.post('/api/novels/:id/import', async (req, res) => {
+  const novel = getNovel(req.params.id)
+  if (!novel) return res.status(404).json({ error: '小说不存在' })
+  const { text, replace } = req.body || {}
+  if (!text || !String(text).trim()) return res.status(400).json({ error: '导入内容为空' })
+
+  const raw = String(text).replace(/^\uFEFF/, '')
+  // 原样导回时保留正文自带的 CRLF；整份文件被转换为 Windows 换行时再做规范化。
+  const normalized = raw.replace(/\r\n/g, '\n')
+  let blocks = splitWorkshopExport(raw)
+  if (!blocks && normalized !== raw) blocks = splitWorkshopExport(normalized)
+  blocks ??= splitOrdinaryText(normalized)
+  if (!blocks.length) return res.status(400).json({ error: '没有可导入的章节' })
+  const imported = blocks.map(({ title, content }, i) => ({
+    index: i + 1,
+    title,
+    content,
+    words: countTextUnits(content),
+    status: 'done'
+  }))
 
   // 落库走书级事务：导入的「读-改-写」若绕过写队列，恰好撞上章节生成任务
   // 事务的读写间隙时，整批导入章节会被过期整书快照静默覆盖掉
@@ -4525,21 +5119,29 @@ app.put('/api/novels/:id/chapters/:index', async (req, res) => {
       throw error
     }
     const contentChanged = typeof content === 'string' && content !== chapter.content
-    if (contentChanged) pushHistory(novel, `手动编辑第${idx}章前`)
+    const aiBaseline = typeof req.body?.aiBaseline === 'string' ? req.body.aiBaseline : undefined
+    if (contentChanged)
+      pushHistory(novel, aiBaseline === undefined ? `手动编辑第${idx}章前` : `采用 AI 候选第${idx}章前`)
     if (typeof title === 'string' && title.trim()) {
       chapter.title = title.trim()
       const o = (novel.outline || []).find(x => (chapter.oid ? x.oid === chapter.oid : x.index === chapter.index))
       if (o) o.title = chapter.title
     }
-    if (typeof content === 'string') {
+    if (contentChanged) {
       const prevContext = chapter.context || {}
-      const prevWords = contentChanged ? countTextUnits(chapter.content || '') : 0
+      const baseline = aiBaseline ?? chapter.content
+      const handEdited = content !== baseline
+      const voiceEvidence = evidenceAfterEdit(chapter.content, content, prevContext.voiceEvidence, aiBaseline)
       chapter.content = content
       chapter.words = countTextUnits(content)
-      if (contentChanged) wordsDelta = chapter.words - prevWords
+      wordsDelta = chapter.words - countTextUnits(baseline)
       chapter.status = 'done'
-      chapter.context = { ...prevContext, ...buildChapterContext(novel, chapter.index, content, 'manual') }
-      if (contentChanged) chapter.context.manualEdits = (Number(prevContext.manualEdits) || 0) + 1
+      chapter.context = {
+        ...prevContext,
+        ...buildChapterContext(novel, chapter.index, content, handEdited ? 'manual' : 'generated'),
+        manualEdits: (Number(prevContext.manualEdits) || 0) + Number(handEdited),
+        voiceEvidence
+      }
     }
     return novel
   })
@@ -4740,9 +5342,7 @@ app.post('/api/backup/restore', (req, res) => {
   const ids = new Set()
   try {
     // 同一 ID 出现多次时沿用旧行为「后者覆盖前者」，但两份都要通过校验
-    const deduped = new Map()
-    for (const novel of data.novels) deduped.set(novel?.id, novel)
-    for (const novel of deduped.values()) {
+    for (const novel of data.novels) {
       if (!novel || typeof novel.id !== 'string' || !ID_RE.test(novel.id)) throw new Error('作品 ID 缺失或不合法')
       ids.add(novel.id)
       for (const key of ['outline', 'chapters']) {
@@ -4754,13 +5354,14 @@ app.post('/api/backup/restore', (req, res) => {
       }
       normalizeNovel(structuredClone(novel))
     }
+    const requireBackupNovel = (key, id) => {
+      if (!ids.has(id)) throw new Error(key + ' 引用了不在备份中的作品：' + id)
+    }
     for (const key of ['histories', 'historyBlobs', 'chats']) {
       if (data[key] !== undefined && (!data[key] || typeof data[key] !== 'object' || Array.isArray(data[key])))
         throw new Error(key + ' 结构不正确')
       for (const [id, value] of Object.entries(data[key] || {})) {
-        if (!ID_RE.test(id)) throw new Error(key + ' 中的作品 ID 不合法')
-        // 作品已不在备份里（曾被删除但历史/对话残留）时跳过，与旧行为一致，不因此拒绝整份备份
-        if (!ids.has(id)) continue
+        requireBackupNovel(key, id)
         if (key === 'histories' && !Array.isArray(value)) throw new Error('历史列表不正确')
         if (key === 'chats' && !Array.isArray(value) && !Array.isArray(value?.sessions))
           throw new Error('对话结构不正确')
@@ -4779,6 +5380,29 @@ app.post('/api/backup/restore', (req, res) => {
     for (const key of ['shelf', 'prefs', 'dailyStats'])
       if (data[key] !== undefined && (!data[key] || typeof data[key] !== 'object' || Array.isArray(data[key])))
         throw new Error(key + ' 结构不正确')
+    // dailyStats 是全局写作日历，可能保留已删除作品的历史字数，不按本包作品过滤。
+    if (data.shelf !== undefined) {
+      if (!Array.isArray(data.shelf.items)) throw new Error('shelf.items 应为列表')
+      const itemIds = new Set()
+      for (const item of data.shelf.items) {
+        if (
+          !item ||
+          typeof item.id !== 'string' ||
+          !ID_RE.test(item.id) ||
+          itemIds.has(item.id) ||
+          typeof item.title !== 'string' ||
+          !item.title.trim() ||
+          typeof item.content !== 'string' ||
+          !['draft', 'material'].includes(item.kind) ||
+          !Array.isArray(item.tags) ||
+          item.tags.some(tag => typeof tag !== 'string') ||
+          !Number.isFinite(item.createdAt) ||
+          !Number.isFinite(item.updatedAt)
+        )
+          throw new Error('shelf.items 中的条目不正确或 ID 重复')
+        itemIds.add(item.id)
+      }
+    }
     for (const skill of data.customSkills || [])
       if (
         !skill ||
@@ -4800,18 +5424,17 @@ app.post('/api/backup/restore', (req, res) => {
   }
   // 文件级回滚点包含写前副本、历史正文块和技能原件；错误时恢复整个受影响集合。
   const checkpoint = path.join(BACKUP_DIR, 'restore-checkpoint-' + crypto.randomUUID())
-  const targets = [
-    NOVELS_DIR,
-    HISTORY_DIR,
-    CHATS_DIR,
-    path.join(DATA_DIR, 'skills'),
+  const targets = [NOVELS_DIR, HISTORY_DIR, CHATS_DIR, path.join(DATA_DIR, 'skills')]
+  // 根目录下的 JSON 不在上述目录快照内；原子写还会替换其 .bak。
+  for (const file of [
     path.join(DATA_DIR, 'custom_styles.json'),
     path.join(DATA_DIR, 'custom_templates.json'),
     SHELF_FILE,
     SETTINGS_FILE,
     STATS_FILE,
     STATION_NAMES_FILE
-  ]
+  ])
+    targets.push(file, file + '.bak')
   const existed = targets.map(target => fs.existsSync(target))
   try {
     fs.mkdirSync(checkpoint, { recursive: true })
@@ -4860,8 +5483,7 @@ app.post('/api/backup/restore', (req, res) => {
     if (Array.isArray(data.customTemplates))
       writeJson(path.join(DATA_DIR, 'custom_templates.json'), data.customTemplates)
     // 素材与草稿 / 写作偏好 / 码字统计：旧备份没有这些字段则跳过，保留当前值
-    if (data.shelf && typeof data.shelf === 'object')
-      writeJson(SHELF_FILE, { items: Array.isArray(data.shelf.items) ? data.shelf.items : [] })
+    if (data.shelf !== undefined) writeJson(SHELF_FILE, { items: data.shelf.items })
     if (data.prefs && typeof data.prefs === 'object' && Object.keys(data.prefs).length)
       writeJson(SETTINGS_FILE, data.prefs)
     if (data.dailyStats && typeof data.dailyStats === 'object') writeJson(STATS_FILE, data.dailyStats)
@@ -5202,9 +5824,22 @@ app.get('/api/novels/:id/export', (req, res) => {
   if (novel.synopsis) content += `\n【简介】${novel.synopsis}\n`
   if (novel.masterOutline) content += `\n\n${'—'.repeat(6)} 总纲 ${'—'.repeat(6)}\n${novel.masterOutline}\n`
   const chapters = [...(novel.chapters || [])].sort((a, b) => a.index - b.index)
-  for (const ch of chapters) {
-    content += `\n\n${'='.repeat(24)}\n第${ch.index}章 ${ch.title}\n${'='.repeat(24)}\n\n${ch.content}\n`
+  const occupied = new Set()
+  function reserveLines(text) {
+    for (const line of String(text ?? '').matchAll(/^={24,}$/gm)) occupied.add(line[0].length)
   }
+  reserveLines(content)
+  for (const ch of chapters) {
+    reserveLines(ch.title)
+    reserveLines(ch.content)
+  }
+  let width = 24
+  while (occupied.has(width)) width++
+  const rule = '='.repeat(width)
+  for (const ch of chapters) {
+    content += `\n\n${rule}\n第${ch.index}章 ${ch.title ?? ''}\n${rule}\n\n${ch.content ?? ''}\n`
+  }
+  content += `\n${fullTextFooter}${rule} -->\n`
   const fmt = req.query.format === 'txt' ? 'txt' : 'md'
   const filename = encodeURIComponent(`${novel.title}_全文.${fmt}`)
   res.setHeader('Content-Type', 'text/plain; charset=utf-8')
@@ -5477,6 +6112,18 @@ app.use((err, req, res, next) => {
 
 // ---------- 启动（供 Electron 与独立运行复用）----------
 let activeServer = null
+let stopping = false
+let exiting = false
+let unfinishedJobs = 0 // 超时守卫可提前将任务出表；异步收尾结束才算排空
+let lifecycle = Promise.resolve()
+
+// 启停按调用顺序执行；一次失败不能阻断后续重试。
+function transition(run) {
+  const result = lifecycle.then(run)
+  lifecycle = result.catch(() => {})
+  return result
+}
+
 function listen(port) {
   return new Promise((resolve, reject) => {
     const srv = app.listen(port, '127.0.0.1', () => resolve(srv))
@@ -5484,13 +6131,23 @@ function listen(port) {
   })
 }
 
-export async function stopServer() {
-  if (!activeServer) return
-  abortAllJobs('服务已停止，任务已中止')
-  const srv = activeServer
-  activeServer = null
-  await new Promise(resolve => srv.close(resolve))
-  releaseInstanceLock()
+export function stopServer() {
+  return transition(async () => {
+    if (!activeServer) return
+    stopping = true
+    cancelAutoBackup()
+    const closed = new Promise((resolve, reject) => {
+      activeServer.close(err => (err ? reject(err) : resolve()))
+      activeServer.closeIdleConnections?.()
+    })
+    abortAllJobs('服务已停止，任务已中止')
+    await closed
+    await drainJobs(Infinity)
+    releaseInstanceLock()
+    activeServer = null
+    stopping = false
+    removeShutdownHooks()
+  })
 }
 
 /**
@@ -5535,74 +6192,38 @@ function readLock() {
   }
 }
 
-/**
- * 系统级反查某个 pid：返回创建时刻（ms）与命令行，取不到的字段为 null。
- * Windows 走一次 CIM 查询（比 tasklist 多拿创建时间，正是判定 PID 回收的关键）；
- * POSIX 读 /proc/<pid>/cmdline 与 /proc/<pid> 目录 mtime（即进程启动时刻）。
- */
+// 进程查询受限时不能把「查不到」当成「已退出」。先做无副作用的存活检查，
+// Windows 再用 Get-Process 读取镜像和启动时间，避免依赖 tasklist / WMI。
 function readProcessInfo(pid) {
-  if (process.platform === 'win32') {
+  if (process.platform !== 'win32') {
     try {
-      const ps = path.join(
-        process.env.SystemRoot || 'C:\\Windows',
-        'System32',
-        'WindowsPowerShell',
-        'v1.0',
-        'powershell.exe'
-      )
-      // Ticks 差值换算成 Unix 毫秒：绕开本地时区与日期序列化差异
-      const out = execSync(
-        `${JSON.stringify(ps)} -NoProfile -NonInteractive -Command "` +
-          `$p=Get-CimInstance Win32_Process -Filter 'ProcessId=${pid}'; ` +
-          // 格式串必须用单引号：cmd.exe 会先吃掉双引号，剩下的 {0}|{1} 会被 PowerShell 当成脚本块解析
-          `if($p){'{0}|{1}' -f [int64](($p.CreationDate.ToUniversalTime().Ticks-621355968000000000)/10000), $p.CommandLine}"`,
-        { encoding: 'utf8', timeout: 10000, windowsHide: true }
-      )
-      const line = String(out || '')
-        .trim()
-        .split(/\r?\n/)
-        .filter(Boolean)
-        .pop()
-      if (!line) return { startedAt: null, cmdline: null }
-      const cut = line.indexOf('|')
-      const ms = Number(cut >= 0 ? line.slice(0, cut) : line)
-      return {
-        startedAt: Number.isFinite(ms) && ms > 0 ? ms : null,
-        cmdline: cut >= 0 ? line.slice(cut + 1) : null
-      }
+      return { cmdline: fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ') }
     } catch {
-      return { startedAt: null, cmdline: null }
+      return {}
     }
   }
   try {
-    const cmd = fs.readFileSync(`/proc/${pid}/cmdline`, 'utf8').replace(/\0/g, ' ').trim()
-    const st = fs.statSync(`/proc/${pid}`)
-    return { startedAt: st.mtimeMs || null, cmdline: cmd || null }
+    const ps = path.join(
+      process.env.SystemRoot || 'C:\\Windows',
+      'System32',
+      'WindowsPowerShell',
+      'v1.0',
+      'powershell.exe'
+    )
+    const out = execFileSync(
+      ps,
+      [
+        '-NoProfile',
+        '-NonInteractive',
+        '-Command',
+        `$p = Get-Process -Id ${pid} -ErrorAction Stop; $p.ProcessName; if ($p.StartTime) { ([DateTimeOffset]$p.StartTime).ToUnixTimeMilliseconds() }`
+      ],
+      { encoding: 'utf8', timeout: 5000, windowsHide: true }
+    )
+    const [image, time] = out.trim().split(/\r?\n/)
+    return { name: image ? image + '.exe' : null, startedAt: Number(time) || null }
   } catch {
-    return { startedAt: null, cmdline: null }
-  }
-}
-
-/**
- * 快速反查：进程还在不在、镜像名是什么。
- *
- * 比 CIM 轻得多（tasklist 不依赖 WMI 服务冷启动），而且镜像名能直接区分
- * 「PID 被系统回收给别的程序」——这正是「进程还活着但锁早已作废」的主因。
- * 取不到就返回 null（当作进程不存在），后续还有租约兜底。
- */
-function readProcessImage(pid) {
-  if (!pid) return null
-  try {
-    const out = execSync(`tasklist /FI "PID eq ${pid}" /FO CSV /NH`, {
-      encoding: 'utf8',
-      timeout: 8000,
-      windowsHide: true
-    })
-    const m = String(out || '').match(/"([^"]+)","(\d+)"/)
-    if (!m) return null
-    return { name: m[1], pid: Number(m[2]) }
-  } catch {
-    return null
+    return {}
   }
 }
 
@@ -5648,14 +6269,15 @@ function stopLockHeartbeat() {
  *  - 什么都查不到 → 保守认定「还在跑」，绝不误抢正在写数据的实例
  */
 function lockHolderAlive(existing) {
-  if (!existing || !Number.isFinite(existing.pid)) return false
+  if (!Number.isSafeInteger(existing?.pid) || existing.pid <= 0 || existing.pid > 0x7fffffff) return false
   if (existing.pid === process.pid) return true
-
-  const task = readProcessImage(existing.pid)
-  if (!task) return false
-  if (!LOCK_SELF_IMAGE_RE.test(task.name)) return false
-
+  try {
+    process.kill(existing.pid, 0)
+  } catch (err) {
+    if (err.code === 'ESRCH') return false
+  }
   const info = readProcessInfo(existing.pid)
+  if (info.name && !LOCK_SELF_IMAGE_RE.test(info.name)) return false
   if (info.startedAt != null && existing.startedAt) {
     // 持有者必然在写锁之前就已存在；创建时间晚于写锁时刻 → 号码被回收
     return info.startedAt <= existing.startedAt + 1000
@@ -5699,6 +6321,7 @@ function acquireInstanceLock() {
     lockOwned = true
     return
   }
+  if (!existing && lockLeaseFresh()) throw new Error('数据目录锁正在初始化，请稍后重试')
   if (existing && lockHolderAlive(existing)) {
     const startedAt = existing.startedAt ? new Date(existing.startedAt).toLocaleString() : '未知时间'
     throw new Error(
@@ -5736,47 +6359,58 @@ function releaseInstanceLock() {
   }
 }
 
-export async function startServer(preferredPort = 3789, options = {}) {
+export function startServer(preferredPort = 3789, options = {}) {
+  return transition(() => startListening(preferredPort, options))
+}
+
+async function startListening(preferredPort, options) {
+  if (exiting) throw new Error('服务正在退出，不能重新启动')
   // 幂等：Electron 的 activate 会重建窗口并再次调用 startServer；
   // 已在监听时直接返回现有端口，不要二次 listen / 抢锁
   if (activeServer) return activeServer.address().port
   const strictPort = !!options.strictPort
   acquireInstanceLock()
   const lastPort = strictPort ? preferredPort : preferredPort + 19
+  installShutdownHooks()
   for (let p = preferredPort; p <= lastPort; p++) {
     try {
-      const srv = await listen(p)
-      activeServer = srv
-      const actual = srv.address().port
-      console.log(`[novel-writer] 服务已启动: http://127.0.0.1:${actual}`)
-      installShutdownHooks()
-      scheduleAutoBackup()
-      return actual
+      activeServer = await listen(p)
     } catch {
-      // 端口被占用，尝试下一个
+      continue // 端口被占用，尝试下一个
     }
+    const actual = activeServer.address().port
+    scheduleAutoBackup()
+    console.log(`[novel-writer] 服务已启动: http://127.0.0.1:${actual}`)
+    return actual
   }
+  removeShutdownHooks()
   releaseInstanceLock()
   throw new Error(strictPort ? `端口 ${preferredPort} 已被占用` : '无可用端口')
 }
 
 // ---------- 进程退出清理 ----------
-// 退出时：① 停掉所有在跑的任务（掐断上游请求）② 释放实例锁，避免下次启动被自己的陈旧锁拦住
-let shutdownHooksInstalled = false
+function onShutdownSignal() {
+  if (exiting) return
+  exiting = true
+  stopServer().then(
+    () => process.exit(0),
+    err => {
+      console.error('[novel-writer] 服务关闭失败:', err)
+      process.exit(1)
+    }
+  )
+}
+
 function installShutdownHooks() {
-  if (shutdownHooksInstalled) return
-  shutdownHooksInstalled = true
-  const cleanup = () => {
-    abortAllJobs()
-    releaseInstanceLock()
-  }
-  process.once('exit', cleanup)
-  for (const sig of ['SIGINT', 'SIGTERM']) {
-    process.once(sig, () => {
-      cleanup()
-      process.exit(0)
-    })
-  }
+  process.once('exit', releaseInstanceLock) // 强制同步退出时无法等待异步收尾
+  process.on('SIGINT', onShutdownSignal)
+  process.on('SIGTERM', onShutdownSignal)
+}
+
+function removeShutdownHooks() {
+  process.off('exit', releaseInstanceLock)
+  process.off('SIGINT', onShutdownSignal)
+  process.off('SIGTERM', onShutdownSignal)
 }
 
 /** 停掉所有运行中的后台任务（窗口关闭 / 进程退出时调用） */
@@ -5801,9 +6435,7 @@ export function drainJobs(ms = 1500) {
   const until = Date.now() + ms
   return new Promise(resolve => {
     const tick = () => {
-      let running = 0
-      for (const j of jobs.values()) if (j.status === 'running') running++
-      if (!running || Date.now() >= until) return resolve()
+      if ((!unfinishedJobs && !pendingFileWriteCount()) || Date.now() >= until) return resolve()
       setTimeout(tick, 100)
     }
     tick()
@@ -5896,27 +6528,27 @@ function runAutoBackup() {
   }
 }
 
+let startupMaintenance = null
+let dailyMaintenance = null
+
+function cancelAutoBackup() {
+  clearTimeout(startupMaintenance)
+  clearInterval(dailyMaintenance)
+  startupMaintenance = dailyMaintenance = null
+}
+
 function scheduleAutoBackup() {
-  const sweep = () => {
+  const maintain = () => {
+    runAutoBackup()
     gcAttachments()
     gcPortraits()
     pruneOldRecycle()
     pruneOrphanBaks()
   }
-  const t = setTimeout(() => {
-    runAutoBackup()
-    sweep()
-  }, 3000) // 启动稳定后再做，避开端口/窗口初始化
-  t.unref?.()
-  // 长期挂机不重启也要能回收：每天扫一遍
-  const day = setInterval(
-    () => {
-      runAutoBackup()
-      sweep()
-    },
-    24 * 3600 * 1000
-  )
-  day.unref?.()
+  startupMaintenance = setTimeout(maintain, 3000)
+  startupMaintenance.unref?.()
+  dailyMaintenance = setInterval(maintain, 24 * 3600 * 1000)
+  dailyMaintenance.unref?.()
 }
 
 /**

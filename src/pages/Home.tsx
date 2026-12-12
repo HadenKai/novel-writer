@@ -106,15 +106,6 @@ function progressText(n: NovelMeta) {
   return n.chaptersDone > 0 ? `已写 ${n.chaptersDone} 章` : '尚未开始'
 }
 
-function greeting() {
-  const h = new Date().getHours()
-  if (h < 5) return '夜深了'
-  if (h < 11) return '早上好'
-  if (h < 14) return '中午好'
-  if (h < 18) return '下午好'
-  return '晚上好'
-}
-
 /** 类型标签的颜色：按题材归到四种低饱和色里，同一题材始终同色 */
 function genreTone(genre: string) {
   if (/奇幻|玄|仙|武|侠/.test(genre)) return 'jade'
@@ -506,23 +497,17 @@ export default function Home() {
 
   return (
     <div className="home-page">
-      <header className="home-hero">
-        <InkLandscape className="home-hero-art" pagoda />
-        <div className="home-hero-copy">
-          <h1>{novels.length || loading ? `${greeting()}，继续写下去` : `${greeting()}，从第一部作品开始`}</h1>
-          <p>
-            {today > 0 ? (
-              <>
-                今日已写 <strong className="ink-num">{today.toLocaleString('zh-CN')}</strong> 字
-                {streak > 1 ? ` · 已连续写作 ${streak} 天` : ' · 加油，书写你的故事'}
-              </>
-            ) : streak > 0 ? (
-              `今天还没有落笔 · 已连续写作 ${streak} 天，别让它断了`
-            ) : (
-              '落下第一句，故事就开始了'
-            )}
+      <header className="desk-masthead">
+        <div>
+          <p className="desk-dateline">
+            {new Intl.DateTimeFormat('zh-CN', { month: 'long', day: 'numeric', weekday: 'long' }).format(new Date())}
           </p>
+          <h1>我的书桌</h1>
         </div>
+        <p className="desk-tally">
+          今日落笔 <strong>{today.toLocaleString('zh-CN')}</strong> 字
+          {streak > 1 && <small>连续写作 {streak} 天</small>}
+        </p>
       </header>
 
       <div className="home-layout">
@@ -538,9 +523,10 @@ export default function Home() {
                   <BookCover novel={recent[0]} />
                 </span>
                 <span className="home-feature-body">
+                  <span className="folio-label">案头手稿</span>
                   <span className="home-feature-head">
                     <span className="home-feature-title" title={recent[0].title}>
-                      《{recent[0].title || '未命名作品'}》
+                      {recent[0].title || '未命名作品'}
                     </span>
                     <span className={`ink-pill ink-pill--${genreTone(recent[0].genre || '')}`}>
                       {recent[0].genre || '未分类'}
@@ -576,11 +562,9 @@ export default function Home() {
                   >
                     <span style={{ width: `${featureRatio ?? progressOf(recent[0])}%` }} />
                   </span>
-                </span>
-                <span className="home-feature-cta">
-                  <CloudScroll className="home-feature-cta-cloud" />
-                  继续创作
-                  <HomeIcon name="chevron" />
+                  <span className="home-feature-cta">
+                    继续创作 <HomeIcon name="chevron" />
+                  </span>
                 </span>
               </Link>
             </section>

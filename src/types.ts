@@ -262,6 +262,8 @@ export type ChatActionStatus = 'applied' | 'started' | 'rejected' | 'failed'
 
 /** 管家动作（应用前的旧值快照保存在 before，撤销时恢复） */
 export interface ChatAction {
+  actionId?: string
+  undoneAt?: number
   type:
     | 'chapterPrompt'
     | 'outlineSummary'
@@ -354,13 +356,27 @@ export interface ChatResearch {
   sources: ChatResearchSource[]
 }
 
+export interface ChatContextUsage {
+  cachedTokens?: number
+  textChars: number
+  limit: number
+  recentMessages: number
+  foldedMessages: number
+  excerptedMessages: number
+  compactRules: boolean
+  dossierClipped: boolean
+  actionsPaused?: boolean
+}
+
 /** 创作管家的对话消息（按书持久化） */
 export interface ChatMessage {
+  requestId?: string
   role: 'user' | 'assistant'
   content: string
   at: number
   /** 管家消息：已自动应用的代改动作（可撤销） */
   actions?: ChatAction[]
+  contextUsage?: ChatContextUsage
   /** 本轮联网检索的来源（有检索动作时才有） */
   research?: ChatResearch
   /**
@@ -430,6 +446,12 @@ export interface ChapterReview {
 }
 
 export interface GenJob {
+  chapterOid?: string
+  previewRequestId?: string
+  cachedTokens?: number
+  actionsPaused?: boolean
+  /** 正文 / 推理游标的版本，旧服务端可能不返回 */
+  revision?: number
   previewOnly?: boolean
   proposals?: RevisionProposal[]
   /** 写作 Agent 阶段：plan → draft → review → revise → done（空串表示未启用） */
@@ -461,6 +483,7 @@ export interface GenJob {
   linkContext?: boolean | null
   /** 管家消息：本次回复自动应用的代改动作 */
   actions?: ChatAction[]
+  contextUsage?: ChatContextUsage
   /** 管家对话任务所属的会话 id（重连认领时据此切回对应会话，避免串会话） */
   sessionId?: string | null
   /** 任务结束后的结构化结果（如一致性检查的问题清单、拆书报告） */
@@ -495,7 +518,9 @@ export interface GenJob {
  */
 export interface JobDelta extends Omit<GenJob, 'stream' | 'reasoning'> {
   delta: {
-    /** 本次新增的正文片段（调用方 append 到已有内容后） */
+    /** 游标失效，两个片段应整体替换本地预览 */
+    reset?: boolean
+    /** 正文片段 */
     stream: string
     /** 本次新增的思考片段 */
     reasoning: string

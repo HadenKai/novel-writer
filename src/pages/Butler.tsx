@@ -6,12 +6,16 @@ import { useNavigate, useSearchParams, Navigate } from 'react-router-dom'
 import { api, ApiError, NotFoundError } from '../lib/api'
 import { useJobPoll } from '../lib/useJobPoll'
 import { useNovel } from '../lib/hooks/useNovel'
-import { useJob } from '../lib/hooks/useJob'
+import { acceptedJob, useJob } from '../lib/hooks/useJob'
 import { useModels } from '../lib/hooks/useModels'
 import { useSmoothText } from '../lib/hooks/useSmoothText'
 import { describeModelError } from '../lib/errors'
 import {
   getChatDraft,
+  reconcileChatDraft,
+  forgetChatDraft,
+  forgetBookDrafts,
+  type QueuedMessage,
   setChatDraft,
   getChatScroll,
   setChatScroll,
@@ -53,6 +57,36 @@ type PendingAttachment =
 /** 长会话尾部消息窗口：默认挂载最近 60 条，更早的按需展开 */
 const BUTLER_MSG_WINDOW = 60
 
+function ContextUsageNote({ usage }: { usage?: ChatMessage['contextUsage'] }) {
+  if (!usage) return null
+  const { textChars, limit, recentMessages, foldedMessages, excerptedMessages, compactRules, dossierClipped } = usage
+  const compact = !!(foldedMessages || excerptedMessages || compactRules || dossierClipped)
+
+  return (
+    <details className="mt-2 text-[12px] leading-relaxed text-[var(--text-dim)]">
+      <summary className="w-fit cursor-pointer">
+        {compact ? '本次上下文已压缩' : '上下文与缓存'}
+        {usage.cachedTokens !== undefined && ` · 缓存命中 ${usage.cachedTokens} tokens`}
+      </summary>
+      <p>
+        {usage.cachedTokens === undefined
+          ? '模型服务未报告本次缓存命中量。'
+          : '命中量来自模型服务最近一次请求，不含其他轮次。'}
+      </p>
+      <p>
+        输入文本 {textChars} / {limit} 字 · 本次近期 {recentMessages} 条 · 折叠 {foldedMessages} 条 · 节选{' '}
+        {excerptedMessages} 条
+      </p>
+      {compact && (
+        <p>
+          {(compactRules || dossierClipped) && '本次使用精简档案。'}
+          压缩仅影响本次发给模型的内容，仍可查看已保存的历史消息。
+        </p>
+      )}
+    </details>
+  )
+}
+
 function fmtElapsed(sec: number) {
   return sec < 60 ? `${sec}s` : `${Math.floor(sec / 60)}m ${String(sec % 60).padStart(2, '0')}s`
 }
@@ -63,10 +97,32 @@ function fmtElapsed(sec: number) {
  * - 支持修改已有书籍（书名/简介/章节等由管家动作完成）与新建书籍
  */
 export default function Butler() {
+  const [params] = useSearchParams()
+  return <BookButler key={params.get('id') || ''} />
+}
+
+function BookButler() {
   const [params, setParams] = useSearchParams()
   const navigate = useNavigate()
   const novelId = params.get('id') || ''
 
+  const alive = useRef(true)
+  useEffect(() => {
+    alive.current = true
+    return () => {
+      alive.current = false
+    }
+  }, [])
+  const [cacheWarning, setCacheWarning] = useState(false)
+  const [sending, setSending] = useState(false)
+  const [useWeb, setUseWeb] = useState(false)
+  const [useKb, setUseKb] = useState(() => {
+    try {
+      return localStorage.getItem('butler-context:' + novelId) !== 'off'
+    } catch {
+      return false
+    }
+  })
   // 单一作品数据源：加载 / 重载统一收口到 useNovel（详见该 hook 注释）
   const modelSyncedFor = useRef('')
   const { novel, loadError, reload } = useNovel(novelId, n => {
@@ -78,36 +134,53 @@ export default function Butler() {
   })
   const models = useModels()
   // 管家对话流任务（chat）与后台轮询 / 收尾统一由 useJob 托管
-  const { job, running, claimRunning, startJob, stop, setJob } = useJob({
-    claim: j => j.type === 'chat',
+  const { job, running, stop, setJob } = useJob({
     onSettled: async j => {
-      await loadChat()
-      const n = await reload()
+      if (!alive.current || j.novelId !== novelId || j.sessionId !== activeSid) return
+      if (j.actions?.some(a => a.type === 'deleteNovel' && a.status === 'applied')) {
+        toast.success('作品已移入回收站。')
+        navigate('/')
+        return
+      }
+      const view = openGenRef.current
+      const refreshed = await loadChat()
+      if (!alive.current || view !== openGenRef.current) return
+      const [n] = await Promise.all([reload(), loadSessions()])
+      if (!alive.current || view !== openGenRef.current || chatScopeRef.current.activeSid !== j.sessionId) return
       if (n && !modelId) setModelId(n.modelId || '')
       if (j.status === 'stopped') toast('已停止回复。')
       if (j.status === 'error') setError(describeModelError(j))
-      lockSend(false)
-      // 排队的消息：本轮正常结束才自动接着发；停止 / 出错时留在队列里，由作者决定
-      if (j.status === 'done' && queuedRef.current.length) {
-        const [next, ...rest] = queuedRef.current
-        setQueued(rest)
-        // 发送失败（断网 / 403）时消息还没进聊天记录，必须回队，否则凭空丢失
-        void sendRef.current(next).then(ok => {
-          if (!ok) setQueued([next, ...queuedRef.current])
-        })
+      // 只自动续发本次停留期间新排的文字。恢复的队列需用户手动确认。
+      const next = queuedRef.current[0]
+      if (
+        j.status === 'done' &&
+        refreshed &&
+        n &&
+        !j.truncated &&
+        !j.actionsPaused &&
+        !j.contextUsage?.actionsPaused &&
+        !j.actions?.some(
+          a => a.status === 'failed' || a.status === 'rejected' || a.type === 'navigate' || a.type === 'deleteNovel'
+        ) &&
+        next &&
+        autoIds.current.has(next.id)
+      ) {
+        void sendRef.current(next.text, next.id)
       }
     }
   })
   // 流式正文按字平滑展开：中转站常把几十上百字攒成一块发，直接渲染就是一蹦一大段
   const smoothStream = useSmoothText(running ? job?.stream || '' : '', running)
   // 回复进行中输入的消息先排队（像成熟的 agent 那样不用干等）
-  const [queued, setQueuedState] = useState<string[]>([])
-  const queuedRef = useRef<string[]>([])
-  const setQueued = (next: string[]) => {
+  const [queued, setQueuedState] = useState<QueuedMessage[]>([])
+  const queuedRef = useRef<QueuedMessage[]>([])
+  const autoIds = useRef(new Set<string>())
+  const setQueued = (next: QueuedMessage[], persist = true) => {
     queuedRef.current = next
     setQueuedState(next)
+    if (persist && novelId) setCacheWarning(!setChatDraft(novelId, { queued: next }, activeSid))
   }
-  const sendRef = useRef<(raw?: string) => Promise<boolean>>(async () => false)
+  const sendRef = useRef<(raw?: string, queueId?: string) => Promise<boolean>>(async () => false)
   // 运行计时：只在回复进行中每秒走一次
   const [clock, setClock] = useState(() => Date.now())
   useEffect(() => {
@@ -139,17 +212,17 @@ export default function Butler() {
   const [sessionLoadError, setSessionLoadError] = useState('')
   const [renamingId, setRenamingId] = useState('')
   const [renameText, setRenameText] = useState('')
-  const [loadingMsgs, setLoadingMsgs] = useState(false)
+  const [loadingMsgs, setLoadingMsgs] = useState(true)
   // 长会话只挂载尾部消息，更早的靠「加载更早的消息」按需展开，避免几百条消息全部进 DOM
   const [msgWindow, setMsgWindow] = useState(BUTLER_MSG_WINDOW)
 
   const setInput = (v: string) => {
     setInputState(v)
-    if (novelId) setChatDraft(novelId, { input: v }, activeSid)
+    if (novelId) setCacheWarning(!setChatDraft(novelId, { input: v }, activeSid))
   }
   const [error, setError] = useState('')
   const [showThinking, setShowThinking] = useState(true)
-  // 授权档位：三档模式下拉，从 localStorage 恢复，切页/重开仍保留
+  // 普通权限记住偏好，高风险仅本轮有效。
   const [agentMode, setAgentModeState] = useState<AgentMode>(() => flagsToMode(getAgentFlags()))
   const setAgentMode = (m: AgentMode) => {
     setAgentModeState(m)
@@ -215,7 +288,7 @@ export default function Butler() {
   const setSel = (ch: number, paras: number[]) => {
     setSelChapter(ch)
     setSelParas(paras)
-    if (novelId) setChatDraft(novelId, { selChapter: ch, selParas: paras }, activeSid)
+    if (novelId) setCacheWarning(!setChatDraft(novelId, { selChapter: ch, selParas: paras }, activeSid))
   }
   const togglePara = (n: number) => {
     setSel(selChapter, selParas.includes(n) ? selParas.filter(x => x !== n) : [...selParas, n])
@@ -297,52 +370,74 @@ export default function Butler() {
 
   /** 拉取会话列表（元信息）；返回列表以便调用方挑选活跃会话 */
   const bootGenRef = useRef(0)
+  const listGenRef = useRef(0)
   const loadSessions = async (): Promise<ChatSessionMeta[]> => {
-    const gen = bootGenRef.current
+    const gen = ++listGenRef.current
     if (!novelId) return []
     setLoadingSessions(true)
     setSessionLoadError('')
     try {
       const r = await api.listChatSessions(novelId)
       const next = r.sessions || []
-      // 慢响应不得盖新状态：切书后 bootGen 已自增，旧的会话列表直接丢弃
-      if (gen !== bootGenRef.current) return next
+      if (gen !== listGenRef.current || !alive.current) return next
       setSessions(next)
       return next
     } catch (e) {
-      if (gen === bootGenRef.current) {
+      if (gen === listGenRef.current && alive.current) {
         const message = (e as Error).message || '对话历史读取失败'
         setSessionLoadError(message)
         setError(message)
       }
       return []
     } finally {
-      if (gen === bootGenRef.current) setLoadingSessions(false)
+      if (gen === listGenRef.current && alive.current) setLoadingSessions(false)
     }
   }
 
   /** 打开某个会话：拉取完整消息，恢复该会话的草稿与滚动位置 */
   const openGenRef = useRef(0)
-  const openSession = async (sid: string, opts: { silent?: boolean } = {}) => {
+  const openSession = async (sid: string, live?: GenJob) => {
     if (!novelId || !sid) return
-    // 排队消息属于当前会话的上下文：切走即清空，避免在途任务结束后串发进新会话
-    if (sid !== activeSid) setQueued([])
+    if (sendLockRef.current) return
     const book = novelId
     const boot = bootGenRef.current
     const gen = ++openGenRef.current
-    if (!opts.silent) setLoadingMsgs(true)
+    setLoadingMsgs(true)
+    loadChatGenRef.current++
     setError('')
     try {
       const r = await api.getChatSession(book, sid)
       // 连点会话或换书：先发的慢响应不得覆盖后点的状态。
-      if (gen !== openGenRef.current || boot !== bootGenRef.current || chatScopeRef.current.novelId !== book) return
+      if (
+        !alive.current ||
+        gen !== openGenRef.current ||
+        boot !== bootGenRef.current ||
+        chatScopeRef.current.novelId !== book
+      )
+        return
       const msgs = r.session?.messages || []
       setActiveSid(sid)
+      setJob(live?.sessionId === sid ? live : null)
       setMessages(msgs)
       setMsgWindow(BUTLER_MSG_WINDOW)
       sessionMsgFloorRef.current = msgs.length ? Math.max(...msgs.map(m => m.at)) : 0
       navDoneRef.current = new Set()
+      if (sid !== activeSid) {
+        autoIds.current.clear()
+        setUseWeb(false)
+        setPending([])
+        setSelOpen(false)
+        setPersistTarget(null)
+        setAgentModeState(flagsToMode(getAgentFlags()))
+      }
+      const accepted = new Set(msgs.flatMap(m => (m.role === 'user' && m.requestId ? [m.requestId] : [])))
+      let saved = reconcileChatDraft(book, sid, accepted)
+      // 第一条消息可能在回执到达之前刷新，此时本地草稿尚未取得会话编号。
+      const first = getChatDraft(book).pendingRequestId
+      if (first && accepted.has(first)) saved = reconcileChatDraft(book, '', accepted) && saved
       const d = getChatDraft(book, sid)
+      setQueued(d.queued, false)
+      setCacheWarning(!saved)
       setInputState(d.input)
       setSelChapter(d.selChapter)
       setSelParas(d.selParas)
@@ -350,7 +445,14 @@ export default function Butler() {
       setLastSession(book, sid)
       setRenamingId('')
     } catch (e) {
-      if (gen !== openGenRef.current || boot !== bootGenRef.current || chatScopeRef.current.novelId !== book) return
+      if (
+        !alive.current ||
+        gen !== openGenRef.current ||
+        boot !== bootGenRef.current ||
+        chatScopeRef.current.novelId !== book
+      )
+        return
+      if (!activeSid) setSessionLoadError('对话历史读取失败')
       if (e instanceof NotFoundError) setError('该会话已不存在，请从左侧另选一个。')
       else setError((e as Error).message)
     } finally {
@@ -377,9 +479,7 @@ export default function Butler() {
       )
         return
       setMessages(r.session?.messages || [])
-      // 刻意不更新 sessionMsgFloorRef：水位语义是「会话装载时的历史水位」（openSession 负责）。
-      // 这里若抬到最新一条，下方自动执行 navigate/deleteNovel 的 effect 会把新回复也当历史跳过，
-      // 「自动跳转」类动作因此从未生效。新消息的防重放由 navDoneRef 兜底，effect 重复运行不会重复执行。
+      return true
     } catch (e) {
       if (gen === loadChatGenRef.current && boot === bootGenRef.current && chatScopeRef.current.novelId === book) {
         setError((e as Error).message)
@@ -393,21 +493,35 @@ export default function Butler() {
     // 换书即自增代号：旧书的 loadSessions/openSession 响应回来后一律作废
     const gen = ++bootGenRef.current
     const myNovel = novelId
+    setLoadingMsgs(true)
     setActiveSid('')
     setMessages([])
     setRenamingId('')
+    // 先定位任务所属的会话，再一次性提交消息与任务，避免先展示另一条线索的流式正文。
+    const live = (await api.getNovelJobs(myNovel).catch(() => [])).find(
+      j => j.novelId === myNovel && j.type === 'chat' && j.sessionId
+    )
+    if (!alive.current || gen !== bootGenRef.current) return
     const list = await loadSessions()
-    if (gen !== bootGenRef.current) return
-    if (!list.length) return
+    if (!alive.current || gen !== bootGenRef.current) return
+    if (!list.length) {
+      const draft = getChatDraft(myNovel)
+      setInputState(draft.input)
+      setQueued(draft.queued, false)
+      setSelChapter(draft.selChapter)
+      setSelParas(draft.selParas)
+      setLoadingMsgs(false)
+      return
+    }
     const remembered = getLastSession(myNovel)
-    const target = list.find(s => s.id === remembered) || list[0]
-    if (target) await openSession(target.id, { silent: true })
+    const target = list.find(s => s.id === live?.sessionId) || list.find(s => s.id === remembered) || list[0]
+    if (target) await openSession(target.id, live)
   }
 
   useEffect(() => {
     if (!novelId) return
-    // 切换书籍：先使旧请求失效，再清空上一本的消息、草稿与导航状态。
-    // 否则旧会话的慢响应可能在新书页面上重新写回消息。
+    // 书籍切换会重新挂载组件。再次初始化时，先使同一组件发出的旧请求失效。
+    listGenRef.current++
     openGenRef.current++
     loadChatGenRef.current++
     setMessages([])
@@ -416,44 +530,18 @@ export default function Butler() {
     setInputState('')
     setSelChapter(0)
     setSelParas([])
-    setQueued([])
+    setQueued([], false)
     setPending([])
     setError('')
     setSessionLoadError('')
     navDoneRef.current = new Set()
     sessionMsgFloorRef.current = null
     initScrollRef.current = false
-    // job 必须一并清掉：上一本书的在途 chat 任务若留着，会禁住新书的输入框、
-    // 流式区继续串显上一本书的正文；claimRunning 只负责认领、从不清空。
-    // 清掉后轮询随之停止，回到旧书时 claimRunning 会重新接上。
     setJob(null)
-    // 一致性检查任务同理：不清会把上一本书的检查结果/进度串到新书
     setConsJob(null)
-    bootSessions()
+    void bootSessions()
     // eslint-disable-next-line react-hooks/exhaustive-deps
   }, [novelId])
-
-  // 刷新 / 重进页面时接回正在跑的管家对话任务
-  useEffect(() => {
-    if (novelId) void claimRunning(novelId)
-  }, [novelId, claimRunning])
-
-  // 认领到的 chat 任务可能属于另一个会话（上次停留的会话 ≠ 在途任务的会话）。
-  // 直接认领会把别的会话的正文串显进当前会话、还锁住输入框——跟着任务切到它所属的会话。
-  // 只在 sessionId 变化时触发一次；在本会话内发起的任务 sessionId 相同，不会多余重载。
-  useEffect(() => {
-    const sid = job?.sessionId
-    if (!sid || job?.type !== 'chat') return
-    if (chatScopeRef.current.activeSid === sid) return
-    void openSession(sid, { silent: true })
-    // eslint-disable-next-line react-hooks/exhaustive-deps
-  }, [job?.sessionId])
-
-  useEffect(() => {
-    // 只在「任务身份或状态」变化时解锁发送，不跟随 job 对象本身（流式期间每 tick 都会换新对象）
-    if (!job || job.status !== 'running') lockSend(false)
-    // eslint-disable-next-line react-hooks/exhaustive-deps -- 依赖语义等价于 [job?.id, job?.status]
-  }, [job?.id, job?.status])
 
   // 管家只有一个：本书管家。不带作品 id 直接回首页选书（独立闲聊入口已删除）。
   if (!novelId) return <Navigate to="/" replace />
@@ -466,7 +554,7 @@ export default function Butler() {
   const selChapterParas = selChapterObj ? chapterParas(selChapterObj.content || '') : []
   const selQuote = novel ? selectedQuote(novel, selChapter, selParas) : ''
 
-  const send = async (raw?: string) => {
+  const send = async (raw?: string, queueId?: string) => {
     // 快捷指令 / 排队消息自带文本：不读取也不消耗当前输入框的选段与附件，
     // 否则一条无关的快捷指令会把作者刚附上的图片 / 文档悄悄带走
     const isRaw = raw !== undefined
@@ -480,53 +568,107 @@ export default function Butler() {
       ? []
       : pending.filter((p): p is Extract<PendingAttachment, { kind: 'image' }> => p.kind === 'image')
     const finalText = text || (images.length ? '请结合我发的图片继续。' : '')
-    if (!novelId || !finalText || !models.length || uploading || loadingMsgs || agentModeBusy) return false
+    if (
+      !alive.current ||
+      !novelId ||
+      !finalText ||
+      !models.length ||
+      uploading ||
+      loadingMsgs ||
+      (!activeSid && (loadingSessions || sessions.length > 0)) ||
+      sessionLoadError ||
+      agentModeBusy ||
+      newSessionBusyRef.current
+    )
+      return false
     if (sendLockRef.current || (job && job.status === 'running')) return false
+    // 上一条消息的收尾查询可能尚在路上，不能覆盖本次发送或再启动一条队列任务。
+    loadChatGenRef.current++
+    openGenRef.current++
     lockSend(true)
+    setSending(true)
+    if (allowDangerous && !isRaw) setAgentMode('delegate')
     setError('')
     try {
-      // 没有活跃会话时，服务端会自动新建一个并回传 id
-      const res = await api.sendChat(
-        novelId,
-        finalText,
-        modelId || undefined,
-        butler,
-        butler && allowDangerous,
-        activeSid || undefined,
-        images.map(p => ({ kind: 'image' as const, name: p.name, file: p.file }))
-      )
+      const previous = !isRaw && getChatDraft(novelId, activeSid).pendingRequestId
+      const requestId = queueId || previous || crypto.randomUUID()
+      if (!isRaw && !setChatDraft(novelId, { pendingRequestId: requestId }, activeSid)) setCacheWarning(true)
+      let res: { sessionId: string; jobId: string | null }
+      let recovered = false
+      try {
+        res = await api.sendChat(
+          novelId,
+          finalText,
+          modelId || undefined,
+          butler,
+          butler && allowDangerous && !isRaw,
+          activeSid || undefined,
+          images.map(p => ({ kind: 'image' as const, name: p.name, file: p.file })),
+          { requestId, useWeb, useKb }
+        )
+      } catch (e) {
+        // 重复提交或连接中断只查回执，绝不自动重放会产生副作用的 POST。
+        if (e instanceof ApiError && e.status < 500 && e.status !== 409) throw e
+        const receipt = await api.getChatReceipt(novelId, requestId).catch(() => null)
+        if (!receipt || (activeSid && receipt.sessionId !== activeSid)) {
+          if (e instanceof ApiError && e.status === 409) throw e
+          throw new Error('未能确认消息是否已接收。请先刷新会话核对记录，未自动重发。')
+        }
+        res = receipt
+        recovered = true
+      }
+      if (!alive.current || chatScopeRef.current.activeSid !== activeSid) return true
       const sid = res.sessionId || activeSid
+      if (queueId) {
+        autoIds.current.delete(queueId)
+        setQueued(
+          queuedRef.current.filter(q => q.id !== queueId),
+          false
+        )
+      }
+      let saved = reconcileChatDraft(novelId, activeSid, new Set([requestId]))
+      const draft = getChatDraft(novelId, activeSid)
       if (sid && sid !== activeSid) {
+        const migrated = setChatDraft(novelId, draft, sid)
+        saved = migrated && forgetChatDraft(novelId, activeSid)
+        sessionMsgFloorRef.current = 0
         setActiveSid(sid)
         setLastSession(novelId, sid)
       }
-      // 快捷指令 / 排队消息自带文本：输入框里正在写的草稿与待发送附件都不能被一并清掉
+      setCacheWarning(!saved)
       if (!isRaw) {
-        setInput('')
+        setInputState(draft.input)
+        setSelChapter(draft.selChapter)
+        setSelParas(draft.selParas)
         setPending([])
       }
-      // 发出新消息后总是回到底部跟随回复
       stickRef.current = true
-      setMessages(prev => [
-        ...prev,
-        {
-          role: 'user',
-          content: finalText,
-          at: Date.now(),
-          ...(images.length
-            ? { attachments: images.map(p => ({ kind: 'image' as const, name: p.name, file: p.file })) }
-            : {})
-        }
-      ])
-      const r = await startJob(() => Promise.resolve({ jobId: res.jobId }))
-      if (!r.ok) {
-        setError(r.error)
-        lockSend(false)
-        return false
-      }
       setShowThinking(true)
-      // 标题可能刚从首条消息推导出来，刷新列表
-      loadSessions()
+      if (recovered) {
+        const history = await api.getChatSession(novelId, sid).catch(() => null)
+        if (!alive.current) return true
+        if (history) setMessages(history.session.messages)
+        else setError('已确认消息落盘，暂时无法读取会话，请刷新查看。')
+        if (!res.jobId) {
+          await reload()
+          setError('这条消息已保存，后台任务已结束或过期。请核对会话记录，未重复发送。')
+        }
+      } else {
+        setMessages(prev => [
+          ...prev,
+          {
+            role: 'user',
+            content: finalText,
+            requestId,
+            at: Date.now(),
+            ...(images.length
+              ? { attachments: images.map(p => ({ kind: 'image' as const, name: p.name, file: p.file })) }
+              : {})
+          }
+        ])
+      }
+      setJob(res.jobId ? acceptedJob(res.jobId, novelId, { type: 'chat', sessionId: sid }) : null)
+      void loadSessions()
       return true
     } catch (e) {
       const err = e as Error
@@ -535,8 +677,10 @@ export default function Butler() {
           ? '本地服务拒绝了请求。请确认当前打开的是最新版本，不要混用旧版窗口或旧后端。'
           : err.message
       )
-      lockSend(false)
       return false
+    } finally {
+      lockSend(false)
+      setSending(false)
     }
   }
   sendRef.current = send
@@ -555,21 +699,31 @@ export default function Butler() {
     }
   }
 
+  // 创建、删除或清空成功后，本地结果比之前发起的列表查询更新。
+  const invalidateSessionList = () => {
+    listGenRef.current++
+    setLoadingSessions(false)
+  }
+
   /** 新建会话并切换过去 */
   const newSession = async () => {
-    if (!novelId || running || newSessionBusyRef.current) return
+    if (!novelId || running || sending || uploading || loadingMsgs || newSessionBusyRef.current) return
     newSessionBusyRef.current = true
     try {
       await newSessionInner()
     } finally {
       newSessionBusyRef.current = false
+      setLoadingMsgs(false)
     }
   }
   const newSessionInner = async () => {
     setError('')
     setSessionLoadError('')
+    setLoadingMsgs(true)
     try {
       const r = await api.createChatSession(novelId)
+      if (!alive.current) return
+      invalidateSessionList()
       const created = r.session
       const sid = created?.id
       if (created) {
@@ -585,7 +739,13 @@ export default function Butler() {
       } else {
         await loadSessions()
       }
-      if (sid) await openSession(sid)
+      if (sid) {
+        if (!activeSid) {
+          const draft = getChatDraft(novelId)
+          if (setChatDraft(novelId, draft, sid)) forgetChatDraft(novelId)
+        }
+        await openSession(sid)
+      }
     } catch (e) {
       setError((e as Error).message)
     }
@@ -594,7 +754,8 @@ export default function Butler() {
   /** 切换会话（正在回复时先拦一下，避免消息写错会话） */
   const switchSession = async (sid: string) => {
     if (sid === activeSid) return
-    if (running) {
+    if (newSessionBusyRef.current || (loadingMsgs && !activeSid)) return
+    if (running || sending || uploading || sendLockRef.current) {
       setError('回复生成中，暂不能切换会话；可先「停止」再切换。')
       return
     }
@@ -617,7 +778,7 @@ export default function Butler() {
   }
 
   const removeSession = async (sid: string, title: string) => {
-    if (!novelId || running) return
+    if (!novelId || running || sending || uploading || loadingMsgs) return
     const ok = await confirmDialog({
       title: `删除会话「${title}」？`,
       body: '该会话的全部消息记录会被移除，此操作不可恢复。',
@@ -627,13 +788,14 @@ export default function Butler() {
     if (!ok) return
     try {
       const r = await api.deleteChatSession(novelId, sid)
+      invalidateSessionList()
+      if (!forgetChatDraft(novelId, sid)) setCacheWarning(true)
       setSessions(r.sessions || [])
       if (sid === activeSid) {
         const next = (r.sessions || [])[0]
         if (next) await openSession(next.id)
         else {
-          setActiveSid('')
-          setMessages([])
+          resetConversation()
         }
       }
     } catch (e) {
@@ -641,8 +803,25 @@ export default function Butler() {
     }
   }
 
+  const resetConversation = () => {
+    openGenRef.current++
+    loadChatGenRef.current++
+    setJob(null)
+    setActiveSid('')
+    setMessages([])
+    setInputState('')
+    setSelChapter(0)
+    setSelParas([])
+    setPending([])
+    setPersistTarget(null)
+    setQueued([], false)
+    setUseWeb(false)
+    autoIds.current.clear()
+    setAgentModeState(flagsToMode(getAgentFlags()))
+  }
+
   const clear = async () => {
-    if (!novelId || running) return
+    if (!novelId || running || sending || uploading || loadingMsgs) return
     const ok = await confirmDialog({
       title: '清空全部会话？',
       body: '本书所有研讨会话与消息都会被移除，此操作不可恢复。',
@@ -652,9 +831,10 @@ export default function Butler() {
     if (!ok) return
     try {
       await api.clearChat(novelId)
-      setMessages([])
+      invalidateSessionList()
+      setCacheWarning(!forgetBookDrafts(novelId))
+      resetConversation()
       setSessions([])
-      setActiveSid('')
       undoDoneRef.current = new Set()
       toast.success('全部会话已清空。')
     } catch (e) {
@@ -668,7 +848,25 @@ export default function Butler() {
     setPersistBusy(true)
     setError('')
     try {
-      await api.persistChatToChapter(novelId, persistChapter, persistTarget.text, 'replace')
+      const target = novel?.chapters.find(c => c.index === persistChapter)
+      if (
+        target?.content &&
+        !(await confirmDialog({
+          title: `覆盖第 ${persistChapter} 章？`,
+          body: '本章已有正文，写入前会保存版本历史。',
+          confirmText: '覆盖正文',
+          danger: true
+        }))
+      )
+        return
+      await api.persistChatToChapter(
+        novelId,
+        persistChapter,
+        persistTarget.text,
+        'replace',
+        target?.content ?? null,
+        target?.oid
+      )
       setPersistTarget(null)
       toast.success(`已写入第 ${persistChapter} 章，到「成书」即可查看。`)
       // 走 useNovel 的 reload（带代际校验）：直接 getNovel().then(setNovel) 绕过防竞态，
@@ -700,7 +898,8 @@ export default function Butler() {
         const r = await api.uploadAttachment(f)
         added.push({ key: r.file, kind: 'image', name: f.name, file: r.file, url: r.url })
       }
-      if (added.length) setPending(prev => [...prev, ...added])
+      if (added.length && alive.current && chatScopeRef.current.activeSid === activeSid)
+        setPending(prev => [...prev, ...added])
     } catch (e) {
       setError((e as Error).message)
     } finally {
@@ -715,7 +914,12 @@ export default function Butler() {
       toast('文档仅支持 .txt / .md，图片请选「插入图片」。')
       return
     }
-    const raw = await f.text().catch(() => '')
+    setUploading(true)
+    const raw = await f
+      .text()
+      .catch(() => '')
+      .finally(() => setUploading(false))
+    if (!alive.current || chatScopeRef.current.activeSid !== activeSid) return
     if (!raw.trim()) {
       toast('这个文档是空的。')
       return
@@ -742,25 +946,16 @@ export default function Butler() {
 
   const undoAction = async (msgAt: number, a: ChatAction) => {
     if (!novelId) return
-    const key = `${msgAt}:${a.type}:${a.chapter}:${a.label}`
+    const key = a.actionId
+    if (!key || !activeSid || !msgAt || a.undoneAt) return
     if (undoDoneRef.current.has(key)) return
+    undoDoneRef.current.add(key)
     try {
-      await api.undoChatAction(novelId, a)
-      undoDoneRef.current.add(key)
-      setMessages(prev =>
-        prev.map(m =>
-          m.at === msgAt && m.actions
-            ? {
-                ...m,
-                actions: m.actions.map(x =>
-                  x === a ? { ...x, text: '', before: x.text, label: `${x.label} · 已撤销` } : x
-                )
-              }
-            : m
-        )
-      )
+      await api.undoChatAction(novelId, activeSid, key)
+      await Promise.all([loadChat(), reload()])
       toast.success(`已撤销：${a.label}`)
     } catch (e) {
+      undoDoneRef.current.delete(key)
       setError((e as Error).message)
     }
   }
@@ -770,16 +965,16 @@ export default function Butler() {
   const prettyActionText = (raw: string, type: ChatAction['type']): string => ACTION_META[type]?.pretty?.(raw) ?? raw
 
   const actionCard = (a: ChatAction, msgAt: number) => {
-    const meta = ACTION_META[a.type] ?? ACTION_META_FALLBACK
+    const meta = Object.prototype.hasOwnProperty.call(ACTION_META, a.type) ? ACTION_META[a.type] : ACTION_META_FALLBACK
     const tone = meta.tone
     const status = a.status || 'applied'
-    const revoked = a.label.includes('已撤销')
+    const revoked = !!a.undoneAt
     const rejected = status === 'rejected'
     const failed = status === 'failed'
     const started = status === 'started'
     const dim = revoked || rejected || failed
     // 「不可撤销」与「套用预置」由动作自身的元数据决定，不再在这里堆 type 判断
-    const noUndo = !!meta.noUndo || started
+    const noUndo = !!meta.noUndo || started || !a.actionId || !msgAt
     const isApply = !!meta.applyKind
     const showDiff = !dim && !isApply && !noUndo && !!a.before && a.before !== a.text
     const page = started ? jobPage(a) : null
@@ -788,7 +983,7 @@ export default function Butler() {
     // 工具调用行：图标 · 动作 · 章号 · 状态，右侧撤销；改动内容以 diff 行列在下方
     return (
       <div
-        key={`${msgAt}-${a.type}-${a.chapter}-${a.label}`}
+        key={a.actionId || `${msgAt}-${a.type}-${a.chapter}-${a.label}`}
         className={`tool-call tool-call--${dim ? 'dim' : tone}${rejected || failed ? ' is-failed' : ''}`}
       >
         <div className="tool-call-head">
@@ -801,7 +996,7 @@ export default function Butler() {
           {revoked && <span className="tool-call-status">已撤销</span>}
           {!dim && !started && <span className="tool-call-status is-jade">已完成</span>}
           {!revoked && !rejected && !failed && !noUndo && (
-            <button onClick={() => undoAction(msgAt, a)} className="tool-call-undo">
+            <button disabled={running || sending} onClick={() => undoAction(msgAt, a)} className="tool-call-undo">
               撤销
             </button>
           )}
@@ -912,7 +1107,7 @@ export default function Butler() {
           </button>
           <button
             onClick={newSession}
-            disabled={running}
+            disabled={running || sending}
             className="btn btn--primary btn--sm"
             title="开启一条新的研讨线索"
           >
@@ -923,7 +1118,7 @@ export default function Butler() {
             换作品
           </button>
           {sessions.length > 0 && (
-            <button onClick={clear} disabled={running} className="btn btn--danger btn--sm">
+            <button onClick={clear} disabled={running || sending} className="btn btn--danger btn--sm">
               清空
             </button>
           )}
@@ -937,7 +1132,7 @@ export default function Butler() {
             type="button"
             className="ink-chip collab-quick-chip"
             title={q.text}
-            disabled={running}
+            disabled={running || sending}
             onClick={() => void send(q.text)}
           >
             <BIcon name="knot" size={13} />
@@ -968,7 +1163,7 @@ export default function Butler() {
               </span>
               <button
                 onClick={newSession}
-                disabled={running}
+                disabled={running || sending}
                 title="开启一条新的研讨线索"
                 aria-label="新建研讨线索"
                 className="ml-auto flex h-7 w-7 items-center justify-center rounded-[7px] text-[var(--text-faint)] transition-colors hover:bg-[var(--hover)] hover:text-[var(--text)] disabled:opacity-40"
@@ -986,7 +1181,7 @@ export default function Butler() {
                 <div className="px-2 py-6 text-center text-[11px] leading-[1.8] text-[var(--seal)]">
                   <div>对话历史读取失败</div>
                   <button
-                    onClick={loadSessions}
+                    onClick={() => (activeSid ? void loadSessions() : void bootSessions())}
                     className="mt-2 rounded-[7px] border border-[var(--seal)]/30 px-2 py-1 text-[10px] text-[var(--seal)] hover:bg-[var(--seal)]/[0.08]"
                   >
                     重新读取
@@ -1036,7 +1231,7 @@ export default function Butler() {
                           <button
                             onClick={() => switchSession(s.id)}
                             aria-current={on ? 'true' : undefined}
-                            disabled={running || loadingMsgs}
+                            disabled={running || sending || uploading || loadingMsgs}
                             className="block w-full px-2.5 py-2 pr-12 text-left"
                           >
                             <div
@@ -1074,7 +1269,7 @@ export default function Butler() {
                                 e.stopPropagation()
                                 removeSession(s.id, s.title || '新对话')
                               }}
-                              disabled={running}
+                              disabled={running || sending}
                               title="删除会话"
                               aria-label={`删除会话「${s.title || '新对话'}」`}
                               className="flex h-6 w-6 items-center justify-center rounded-[7px] text-[var(--text-faint)] transition-colors hover:bg-[var(--panel2)] hover:text-[var(--seal)] disabled:opacity-40"
@@ -1273,6 +1468,7 @@ export default function Butler() {
                     <div className="msg-assistant group">
                       {assistantMeta(m.at)}
                       <Markdown text={m.content} className="msg-body" />
+                      <ContextUsageNote usage={m.contextUsage} />
                       {!!m.research?.sources?.length && (
                         <details className="mt-3 rounded-[10px] border border-[var(--line-soft)] bg-[var(--panel2)]/45">
                           <summary className="cursor-pointer px-3 py-2 text-[11.5px] text-[var(--text-dim)]">
@@ -1410,6 +1606,7 @@ export default function Butler() {
                       </div>
                     )
                   )}
+                  <ContextUsageNote usage={job?.contextUsage} />
                   {liveActions.map(a => actionCard(a, 0))}
                 </div>
               )}
@@ -1544,14 +1741,23 @@ export default function Butler() {
           />
 
           <Composer
+            disabled={sending || loadingMsgs || (!activeSid && (sessions.length > 0 || !!sessionLoadError))}
             value={input}
             onChange={setInput}
             onSend={send}
             onStop={stop}
             running={running}
-            sendDisabled={!models.length || uploading || loadingMsgs || agentModeBusy}
+            sendDisabled={
+              !models.length || uploading || loadingMsgs || loadingSessions || !!sessionLoadError || agentModeBusy
+            }
             hasAttachments={pending.length > 0 || !!selQuote}
-            hint={running ? 'Enter 排队 · Shift+Enter 换行' : 'Enter 发送 · Shift+Enter 换行'}
+            hint={
+              running
+                ? pending.length || selQuote || uploading
+                  ? '含附件或选段，请等回复结束后发送'
+                  : 'Enter 排队 · Shift+Enter 换行'
+                : 'Enter 发送 · Shift+Enter 换行'
+            }
             placeholder="描述你的问题，或说明希望怎样修改…"
             plusTitle="添加图片 / 文档 / 选段"
             plusMenu={[
@@ -1601,38 +1807,37 @@ export default function Butler() {
                 </div>
               ) : null
             }
-            onQueue={text => setQueued([...queuedRef.current, text])}
+            onQueue={
+              pending.length || selQuote || uploading
+                ? undefined
+                : text => {
+                    const entry = { id: crypto.randomUUID(), text }
+                    autoIds.current.add(entry.id)
+                    setQueued([...queuedRef.current, entry])
+                  }
+            }
             aboveSlot={
               queued.length > 0 ? (
                 <div className="collab-queue" aria-label="排队中的消息">
                   {queued.map((q, i) => (
-                    <div key={`${i}-${q.slice(0, 12)}`} className="collab-queue-item">
+                    <div key={q.id} className="collab-queue-item">
                       <span className="collab-queue-idx">{running || i > 0 ? `排队 ${i + 1}` : '待发送'}</span>
-                      <span className="collab-queue-text" title={q}>
-                        {q}
+                      <span className="collab-queue-text" title={q.text}>
+                        {q.text}
                       </span>
                       {!running && i === 0 && (
-                        <button
-                          type="button"
-                          onClick={() => {
-                            // 发送成功才出队：send 可能因上传中 / 加载中等返回 false，
-                            // 先出队再发会让消息凭空丢失（自动队列有回队，手动也要有）。
-                            // 完成时按内容找当前位置，期间队列被增删也不会移错项
-                            void send(q).then(ok => {
-                              if (!ok) return
-                              const cur = queuedRef.current
-                              const at = cur.indexOf(q)
-                              if (at >= 0) setQueued(cur.filter((_, j) => j !== at))
-                            })
-                          }}
-                        >
+                        <button type="button" disabled={sending} onClick={() => void send(q.text, q.id)}>
                           发送
                         </button>
                       )}
                       <button
                         type="button"
                         aria-label="移出队列"
-                        onClick={() => setQueued(queued.filter((_, j) => j !== i))}
+                        disabled={sending}
+                        onClick={() => {
+                          autoIds.current.delete(q.id)
+                          setQueued(queued.filter((_, j) => j !== i))
+                        }}
                       >
                         ×
                       </button>
@@ -1646,7 +1851,7 @@ export default function Butler() {
                 <ModelSelect
                   variant="pill"
                   hotkey
-                  disabled={running}
+                  disabled={running || sending}
                   value={modelId}
                   onChange={chooseModel}
                   models={models}
@@ -1659,7 +1864,7 @@ export default function Butler() {
                 <BIcon name={curModeMeta.icon} size={13} />
                 <MenuSelect
                   value={agentMode}
-                  disabled={running || agentModeBusy}
+                  disabled={running || sending || agentModeBusy}
                   ariaLabel="授权模式"
                   title={curModeMeta.hint}
                   className="collab-permission-trigger"
@@ -1676,8 +1881,8 @@ export default function Butler() {
                         next === 'full' &&
                         !(await confirmDialog({
                           title: '允许高风险操作？',
-                          body: '完全访问允许 AI 直接删书、删章和清空正文，不再逐次询问。此授权会记住，部分操作无法撤销。',
-                          confirmText: '允许完全访问',
+                          body: '下一次手动发送的消息可让管家直接删书、删章或清空正文。发送后自动回到代改执行，快捷指令和排队消息不使用这项授权。',
+                          confirmText: '仅允许下一次',
                           danger: true
                         }))
                       )
@@ -1692,20 +1897,51 @@ export default function Butler() {
             }
           />
 
-          {/* 完全访问不再在输入框下方挂一条红色警示：授权胶囊本身是朱砂色，切换时已经确认过一次 */}
-          {(!models.length || !allowDangerous) && (
-            <div className="shrink-0 px-6 pb-3">
-              <div className="collab-footer">
-                {!models.length && <span>尚未配置模型</span>}
-                {!models.length && !allowDangerous && <span>·</span>}
-                {!allowDangerous && (
-                  <span>
-                    {agentMode === 'chat' ? '仅讨论，不修改作品' : '允许修改设定、大纲与正文；请核对动作记录'}
-                  </span>
-                )}
-              </div>
+          <div className="shrink-0 px-6 pb-3">
+            <div className="collab-footer">
+              <label title="随消息发送相关资料库片段和最近的跨书素材。关闭后不再自动附加这些内容。">
+                <input
+                  type="checkbox"
+                  checked={useKb}
+                  disabled={running || sending}
+                  onChange={e => {
+                    setUseKb(e.target.checked)
+                    try {
+                      localStorage.setItem('butler-context:' + novelId, e.target.checked ? 'on' : 'off')
+                    } catch {
+                      toast('本次设置已生效，重启后请重新核对资料权限。')
+                    }
+                  }}
+                />{' '}
+                资料库与素材
+              </label>
+              {butler && (
+                <label title="允许管家发送搜索词或请求公开网页">
+                  <input
+                    type="checkbox"
+                    checked={useWeb}
+                    disabled={running || sending}
+                    onChange={e => setUseWeb(e.target.checked)}
+                  />{' '}
+                  联网检索
+                </label>
+              )}
+              <span>
+                {!models.length
+                  ? '尚未配置模型'
+                  : allowDangerous
+                    ? '仅下一次手动发送允许删书、删章或清空正文'
+                    : butler
+                      ? '可改稿、存素材和启动任务，请核对回执'
+                      : '仅讨论，不修改作品'}
+              </span>
+              {cacheWarning && (
+                <span role="alert" className="text-[var(--danger)]">
+                  本机缓存不可用，离开前请复制草稿和排队文字
+                </span>
+              )}
             </div>
-          )}
+          </div>
         </div>
 
         {/* 右栏：本书速览与正在讨论的章节，只读参考，不打断对话 */}

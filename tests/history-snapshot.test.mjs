@@ -15,8 +15,7 @@
 //  4. 回滚能按 ref 取回正文；未改动章节的正文不在回滚中丢失
 //  5. 旧格式快照（内嵌 content）仍可回滚
 //
-// 说明：所有断言合并在单个 test 内 —— 多个 top-level test 会共享服务端模块状态，
-// 并发 startServer 会互相覆盖 base 端口。
+// 各用例共用临时目录中的服务，分别创建测试书。
 import { test } from 'node:test'
 import assert from 'node:assert/strict'
 import os from 'node:os'
@@ -27,6 +26,7 @@ const tmpData = fs.mkdtempSync(path.join(os.tmpdir(), 'novel-history-'))
 process.env.NOVEL_DATA_DIR = tmpData
 
 const { startServer, stopServer } = await import('../server/app.mjs')
+const { HISTORY_LIMIT } = await import('../server/store.mjs')
 
 let base = ''
 
@@ -59,10 +59,17 @@ const blobCount = id => {
   }
 }
 
-test('版本快照：正文按内容去重、回滚按 ref 取回、旧格式兼容', { timeout: 60000 }, async () => {
+test.before(async () => {
   const port = await startServer(0)
   base = `http://127.0.0.1:${port}`
+})
 
+test.after(async () => {
+  await stopServer()
+  fs.rmSync(tmpData, { recursive: true, force: true })
+})
+
+test('版本快照：正文按内容去重、回滚按 ref 取回、旧格式兼容', { timeout: 60000 }, async () => {
   const created = await j('/api/novels', 'POST', { title: '快照测试书', genre: '玄幻' })
   assert.equal(created.status, 201)
   const id = created.data.id
@@ -229,7 +236,57 @@ test('版本快照：正文按内容去重、回滚按 ref 取回、旧格式兼
     .filter(f => f.endsWith('.txt'))
     .reduce((s, f) => s + fs.statSync(path.join(blobDir(bigId), f)).size, 0)
   assert.ok(bigBlobBytes >= oneChapter * 14 * 0.95, '正文块应承载全部 14 个版本')
+})
 
-  await stopServer()
-  fs.rmSync(tmpData, { recursive: true, force: true })
+async function createRestoreFixture() {
+  const created = await j('/api/novels', 'POST', { title: '回滚边界测试' })
+  assert.equal(created.status, 201)
+  const id = created.data.id
+  const url = `/api/novels/${id}`
+  const imported = await j(`${url}/import`, 'POST', {
+    text: '第1章\n\n初版正文。\n\n第2章\n\n未修改的正文。',
+    replace: true
+  })
+  assert.equal(imported.status, 200)
+  assert.equal(imported.data.chapters, 2)
+  return { id, url }
+}
+
+test('历史已满：自动留档淘汰最老快照后，仍写回该版本的完整正文', async () => {
+  const { id, url } = await createRestoreFixture()
+  for (let version = 1; version <= HISTORY_LIMIT; version++) {
+    const edit = await j(`${url}/chapters/1`, 'PUT', { content: `修订版 ${version}。` })
+    assert.equal(edit.status, 200)
+  }
+  const snapshots = readSnapshots(id)
+  assert.equal(snapshots.length, HISTORY_LIMIT)
+  const oldest = snapshots.at(-1)
+  const file = path.join(blobDir(id), `${oldest.snapshot.chapters[0].ref}.txt`)
+  assert.equal(fs.readFileSync(file, 'utf8'), '初版正文。')
+
+  assert.equal((await j(`${url}/history/${oldest.id}/restore`, 'POST')).status, 200)
+  const history = readSnapshots(id)
+  assert.ok(!history.some(h => h.id === oldest.id))
+  assert.ok(!fs.existsSync(file), '仅最老快照引用的块应已正常回收')
+  const after = await j(url)
+  assert.deepEqual(
+    after.data.chapters.map(c => c.content),
+    ['初版正文。', '未修改的正文。']
+  )
+  assert.equal(history[0].label, '回滚前自动快照')
+  const undoRef = history[0].snapshot.chapters[0].ref
+  assert.equal(fs.readFileSync(path.join(blobDir(id), `${undoRef}.txt`), 'utf8'), `修订版 ${HISTORY_LIMIT}。`)
+})
+
+test('目标快照缺少正文块：返回 409，书稿与版本历史均不改写', async () => {
+  const { id, url } = await createRestoreFixture()
+  assert.equal((await j(`${url}/chapters/1`, 'PUT', { content: '保留这次编辑。' })).status, 200)
+  const history = readSnapshots(id)
+  const before = await j(url)
+  const target = history[0]
+  fs.unlinkSync(path.join(blobDir(id), `${target.snapshot.chapters[1].ref}.txt`))
+  const result = await j(`${url}/history/${target.id}/restore`, 'POST')
+  assert.equal(result.status, 409)
+  assert.deepEqual((await j(url)).data, before.data)
+  assert.deepEqual(readSnapshots(id), history)
 })

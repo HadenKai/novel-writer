@@ -288,7 +288,7 @@ async function createModel(relayBase) {
   ).json()
 }
 
-test('断流存草稿前先留版本快照：半截草稿顶掉整章后可从历史回滚', { timeout: 60000 }, async () => {
+test('断流时保留原章，中断稿独立存入可恢复的版本历史', { timeout: 60000 }, async () => {
   const relay = brokenRelay()
   await new Promise(r => relay.listen(0, '127.0.0.1', r))
   try {
@@ -310,21 +310,13 @@ test('断流存草稿前先留版本快照：半截草稿顶掉整章后可从�
       })
     ).json()
     const job = await waitJob(started.jobId)
-    assert.equal(job.savedDraft, true, '断流时应把已生成部分存为草稿')
-
+    assert.equal(job.recoverySaved, true, '中断稿已单独存入历史')
     const after = await (await fetch(`${base}/api/novels/${novel.id}`)).json()
-    assert.equal(after.chapters[0].status, 'draft', '半截内容应标记为草稿')
-    assert.ok(after.chapters[0].content.includes('半成品'), '草稿应包含已生成的部分')
-
-    // 关键断言：覆盖前留了快照，快照里是覆盖前的完整正文
-    const snaps = readHistorySnapshots(novel.id)
-    const cover = snaps.find(s => s.label === '停笔存草稿前（第1章）')
-    assert.ok(cover, '存草稿覆盖前应自动留版本快照')
-    assert.equal(
-      snapshotChapterContent(novel.id, cover, 1),
-      ORIGINAL,
-      '快照应完整保留覆盖前的正文（内容寻址 blob 或内嵌）'
-    )
+    assert.equal(after.chapters[0].content, ORIGINAL)
+    assert.equal(after.chapters[0].status, 'done')
+    const cover = readHistorySnapshots(novel.id).find(s => s.label.includes('AI 中断稿'))
+    assert.ok(cover)
+    assert.match(snapshotChapterContent(novel.id, cover, 1), /半成品/)
     await fetch(`${base}/api/novels/${novel.id}`, { method: 'DELETE' })
   } finally {
     relay.close()

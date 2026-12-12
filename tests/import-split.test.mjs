@@ -87,3 +87,64 @@ test('导入切章：正文句不误判、内容不丢、标题不重复带章�
     await app.stopServer()
   }
 })
+
+test('全文 TXT / Markdown 经 HTTP 导出后原样导回，兼容旧版和第三方序言', async t => {
+  base = `http://127.0.0.1:${await app.startServer(0)}`
+  t.after(() => app.stopServer())
+  const book = async title => `/api/novels/${(await j('/api/novels', 'POST', { title })).data.id}`
+  const source = await book('雪夜')
+  const target = await book('接收稿')
+  const rule = '='.repeat(24)
+  const frame = (n, title, content) => `\n\n${rule}\n第${n}章 ${title}\n${rule}\n\n${content}\n`
+  async function verify(text, expected) {
+    const result = await j(`${target}/import`, 'POST', { text, replace: true })
+    assert.equal(result.status, 200)
+    assert.equal(result.data.chapters, expected.length)
+    const { chapters } = (await j(target)).data
+    assert.deepEqual(
+      chapters.map(c => [c.title, c.content]),
+      expected
+    )
+  }
+  const first = ['初雪', '门外落雪。']
+  async function add([title, content]) {
+    const created = await j(`${source}/chapters`, 'POST', { title })
+    assert.equal(created.status, 201)
+    assert.equal((await j(`${source}/chapters/${created.data.chapter.index}`, 'PUT', { content })).status, 200)
+  }
+  async function roundTrip(expected) {
+    for (const format of ['txt', 'md']) {
+      const r = await fetch(`${base}${source}/export?format=${format}`)
+      assert.equal(r.status, 200)
+      assert.ok(r.headers.get('content-disposition').endsWith(`.${format}`))
+      const text = await r.text()
+      for (const [title, body] of expected) {
+        assert.ok(text.includes(title))
+        assert.ok(text.includes(body))
+      }
+      await verify(text, expected)
+      await verify('\uFEFF' + text.replaceAll('\n', '\r\n'), expected)
+    }
+  }
+  await add(first)
+  await roundTrip([first])
+  await verify('《雪夜》\n' + frame(1, ...first), [first])
+
+  const fake = '引文\n' + frame(5, '伪章', '引文结束')
+  const id = source.split('/').pop()
+  assert.equal((await j(source, 'PUT', { id, synopsis: fake, masterOutline: fake })).status, 200)
+  const second = ['第七章 原题', `\n  段首\r\n第一章 假标题\n# Chapter 2\n${rule}=\n${fake}\n结尾  \n`]
+  const empty = ['未落笔', '']
+  await add(second)
+  await add(empty)
+  await roundTrip([first, second, empty])
+
+  const oldFront = '《雪夜》\n\n【简介】简介\n第3章 伪标题\n\n\n—————— 总纲 ——————\n第一章 策划\n'
+  const oldBody = ['第九章 原题', `  文内引句\n第3章 雪\n${rule}\n\n`]
+  await verify(oldFront + frame(3, ...oldBody) + frame(9, ...empty), [oldBody, empty])
+  const preface = '《雪夜》\n作者序言'
+  await verify(preface + '\n' + frame(1, ...first), [
+    ['第1章', preface + '\n\n\n' + rule],
+    ['初雪', rule + '\n\n' + first[1]]
+  ])
+})

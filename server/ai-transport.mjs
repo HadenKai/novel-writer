@@ -12,6 +12,26 @@
 //  - 首字节到达后块间隔 120s：此后卡住基本都是链路问题，可安全自愈
 //  - 仅当「尚未产出任何内容」时才重试，已开始输出后失败直接上报，避免正文重复
 
+import { MAX_TOKENS } from './constants.mjs'
+
+const MAX_OUTPUT_TOKENS = 32768 // 包括 reasoning-only 重试在内的传输层上限
+const DEFAULT_LOCAL_WINDOW = 4096
+
+// 管家按整个 messages 的 UTF-16 文本长度裁剪。按每单位 1.5 token 估算中文，
+// 另留 256 token 给角色标记和聊天模板。具体 tokenizer 和图片编码由上游决定。
+// 先预留重试的最高配额，再计算输入预算，因此重试不用裁掉已送入的对话。
+export function chatWindowBudget(conn) {
+  const configured = Math.floor(Number(conn?.contextTokens))
+  const window = Number.isFinite(configured) && configured > 0 ? configured : conn?.local ? DEFAULT_LOCAL_WINDOW : 0
+  if (!window) return { limit: undefined, maxTokens: MAX_TOKENS, outputCeiling: MAX_OUTPUT_TOKENS }
+  const outputCeiling = Math.max(1, Math.min(MAX_OUTPUT_TOKENS, Math.floor(window / 3)))
+  return {
+    limit: Math.floor((window - outputCeiling - Math.min(256, Math.floor(window / 8))) / 1.5),
+    maxTokens: Math.max(1, Math.min(MAX_TOKENS, Math.floor(window / 4))),
+    outputCeiling
+  }
+}
+
 const CONNECT_TIMEOUT_MS = 30000 // 连接建立超时（含收到响应头）
 const CHUNK_TIMEOUT_MS = 120000 // 相邻数据块最大间隔（模型思考慢时不中断）
 const RETRIES = 2 // 整体失败重试次数
@@ -123,14 +143,16 @@ async function* streamOpenAI(opts) {
   }
 }
 
-async function* streamOpenAIRaw({ baseUrl, apiKey, model, temperature, messages, signal, maxTokens, reasoningEffort }) {
+async function* streamOpenAIRaw(opts) {
+  const { baseUrl, apiKey, model, temperature, messages, signal, maxTokens, reasoningEffort } = opts
+  const windowBudget = chatWindowBudget(opts)
+  let outputCeiling = windowBudget.outputCeiling
   const url = normalizeOpenAIBase(baseUrl) + '/chat/completions'
   let lastErr = null
 
   // 思考型模型经常把输出配额全部消耗在 reasoning 上、正文一个字符都没出（流正常结束）。
   // 遇到这种情况自动逐级放大输出上限重试；首轮保持用户/默认配额，避免顶到 DeepSeek 官方 8192 硬上限被 400。
   let baseTokens = maxTokens && maxTokens > 0 ? Math.min(maxTokens, 262144) : 8192
-  const MAX_OUTPUT_TOKENS = 32768
 
   // 被上游判定为「不支持」而摘掉的参数（跨重试保留）
   const dropParams = new Set()
@@ -145,7 +167,7 @@ async function* streamOpenAIRaw({ baseUrl, apiKey, model, temperature, messages,
    *
    * 返回 true 表示参数已调整，可以再试。
    */
-  const adaptOn4xx = hint => {
+  const adaptOn4xx = (hint, sentMax) => {
     const h = String(hint || '').toLowerCase()
     const unsupported = /not support|unsupported|unknown|invalid|unrecognized|deprecat|不支持|无法识别/.test(h)
     // 1) 采样参数不被支持（Gemini 3.x 等）→ 摘掉 temperature
@@ -161,9 +183,14 @@ async function* streamOpenAIRaw({ baseUrl, apiKey, model, temperature, messages,
       dropParams.add('temperature')
       return true
     }
-    // 2) 输出上限不合规 → 先减半，减到下限后直接摘掉该参数
+    // 2) 窗口已知时按实际发送值降级。新上限跨重试生效，不能让网关自行决定输出长度。
     if (/max_tokens|max output|output token|max_completion_tokens|token/.test(h)) {
       if (/too large|exceed|greater|maximum|limit|must be|invalid|range|less than|out of range|上限/.test(h)) {
+        if (windowBudget.limit !== undefined) {
+          if (sentMax <= 1) return false
+          outputCeiling = Math.floor(sentMax / 2)
+          return true
+        }
         if (baseTokens > 2048) {
           baseTokens = Math.max(2048, Math.floor(baseTokens / 2))
           return true
@@ -182,7 +209,7 @@ async function* streamOpenAIRaw({ baseUrl, apiKey, model, temperature, messages,
   let adaptBudget = 3
   let guard = 0 // 总迭代保险丝，避免任何情况下死循环
   while (guard++ < RETRIES + 8) {
-    const effMax = Math.min(baseTokens * Math.pow(2, attempt), MAX_OUTPUT_TOKENS)
+    const effMax = Math.min(baseTokens * Math.pow(2, attempt), outputCeiling)
     const ctrl = new AbortController()
     let aborted = false
     let emitted = false // 本轮是否已经 yield 过内容（思考也算）
@@ -283,6 +310,7 @@ async function* streamOpenAIRaw({ baseUrl, apiKey, model, temperature, messages,
       watchdog.unref?.()
 
       // 解析一行 SSE：只有 JSON 解析失败才忽略；上游塞进流里的 json.error 必须透传。
+      let cachedTokens
       const handleDataLine = function* (payload) {
         if (!payload || payload === '[DONE]') return
         let json = null
@@ -296,6 +324,9 @@ async function* streamOpenAIRaw({ baseUrl, apiKey, model, temperature, messages,
           const retryable = /overload|temporar|upstream|try again|later|busy|retr|quota|rate|insufficient/i.test(emsg)
           throw Object.assign(new Error(`AI 服务错误：${emsg}`), retryable ? { retryable: true } : {})
         }
+        // 部分中转站在 choices 为空的独立尾帧报告用量。未报告与明确的 0 不同。
+        const hit = json.usage?.prompt_tokens_details?.cached_tokens ?? json.usage?.prompt_cache_hit_tokens
+        if (Number.isSafeInteger(hit) && hit >= 0) cachedTokens = hit
         const choice = json.choices?.[0]
         const piece = choice?.delta ?? choice?.message ?? {}
         if (choice?.finish_reason) finishReason = choice.finish_reason
@@ -365,6 +396,7 @@ async function* streamOpenAIRaw({ baseUrl, apiKey, model, temperature, messages,
           const payload = t.slice(5).trim()
           if (payload === '[DONE]') {
             yield* flushEvent()
+            sseDone = true
             continue
           }
           dataLines.push(payload)
@@ -382,12 +414,18 @@ async function* streamOpenAIRaw({ baseUrl, apiKey, model, temperature, messages,
         if (gotReasoning && !gotContent) {
           const hint =
             finishReason === 'length'
-              ? '（流以 finish_reason=length 结束，说明最大输出配额被思考过程耗尽；已尝试自动放大输出上限重试，请稍候）'
+              ? `（finish_reason=length，本次 ${effMax} token 输出配额已被思考耗尽）`
               : '（模型只输出了思考过程，没有输出正文）'
           throw Object.assign(new Error(`模型只输出了思考过程、未返回正文${hint}`), { reasoningOnly: true })
         }
         // 把截断元数据交给调用方：正文被 length 截断时不能当作完整章节保存
-        yield { type: 'meta', finishReason: finishReason || '', truncated: finishReason === 'length' }
+        yield {
+          type: 'meta',
+          finishReason: finishReason || '',
+          truncated: finishReason === 'length',
+          ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+          ...(!finishReason && !sseDone ? { incomplete: true } : {})
+        }
       } finally {
         clearInterval(watchdog)
         try {
@@ -427,14 +465,14 @@ async function* streamOpenAIRaw({ baseUrl, apiKey, model, temperature, messages,
         err.status !== 403 &&
         !emitted &&
         adaptBudget > 0 &&
-        adaptOn4xx(String(err.message || ''))
+        adaptOn4xx(String(err.message || ''), effMax)
       ) {
         adaptBudget--
         await sleep(300)
         continue
       }
       // 只思考没正文：属于「配额不够」，应放大 max_tokens 重试（此时 emitted 为 true，不满足普通重试条件，需单独放行）
-      const growBudget = err.reasoningOnly && effMax < MAX_OUTPUT_TOKENS
+      const growBudget = err.reasoningOnly && effMax < outputCeiling
       // 已经吐出内容后不再因网络问题重试，避免正文被重复拼接
       const retryable =
         !emitted &&
@@ -458,13 +496,14 @@ async function* streamOpenAIRaw({ baseUrl, apiKey, model, temperature, messages,
 
 // ---------- Gemini 原生接口 ----------
 
-async function* streamGemini({ baseUrl, apiKey, model, messages, signal, maxTokens, thinkingLevel }) {
+async function* streamGemini(opts) {
+  const { baseUrl, apiKey, model, messages, signal, maxTokens, thinkingLevel } = opts
+  const { outputCeiling } = chatWindowBudget(opts)
   const base = String(baseUrl || '').replace(/\/+$/, '')
   const url = `${base}/models/${encodeURIComponent(model)}:streamGenerateContent?alt=sse`
   const { systemInstruction, contents } = geminiContents(messages)
   // 思考型模型可能把输出配额全耗在思考上、没出正文，失败时自动放大 maxOutputTokens 重试
   const baseTokens = maxTokens && maxTokens > 0 ? Math.min(maxTokens, 262144) : 8192
-  const MAX_OUTPUT_TOKENS = 32768
   const generationConfig = {}
   // Gemini 3.x：温度等采样参数已弃用，只有思考等级生效（默认 MEDIUM）
   const level = ['LOW', 'MEDIUM', 'HIGH'].includes(thinkingLevel) ? thinkingLevel : 'MEDIUM'
@@ -472,7 +511,7 @@ async function* streamGemini({ baseUrl, apiKey, model, messages, signal, maxToke
 
   let lastErr = null
   for (let attempt = 0; attempt <= GEMINI_RETRIES; attempt++) {
-    const effMax = Math.min(baseTokens * Math.pow(2, attempt), MAX_OUTPUT_TOKENS)
+    const effMax = Math.min(baseTokens * Math.pow(2, attempt), outputCeiling)
     generationConfig.maxOutputTokens = effMax
     const ctrl = new AbortController()
     let aborted = false
@@ -537,6 +576,7 @@ async function* streamGemini({ baseUrl, apiKey, model, messages, signal, maxToke
       watchdog.unref?.()
 
       let geminiFinish = ''
+      let cachedTokens
       const handleGeminiLine = function* (payload) {
         if (!payload) return
         let json = null
@@ -550,6 +590,8 @@ async function* streamGemini({ baseUrl, apiKey, model, messages, signal, maxToke
           const retryable = /overload|temporar|upstream|try again|later|busy|retr|quota|rate|insufficient/i.test(emsg)
           throw Object.assign(new Error(`AI 服务错误：${emsg}`), retryable ? { retryable: true } : {})
         }
+        const hit = json.usageMetadata?.cachedContentTokenCount
+        if (Number.isSafeInteger(hit) && hit >= 0) cachedTokens = hit
         const cand = json.candidates?.[0]
         if (!cand) return
         if (cand.finishReason === 'SAFETY' || cand.finishReason === 'BLOCKLIST') {
@@ -638,6 +680,7 @@ async function* streamGemini({ baseUrl, apiKey, model, messages, signal, maxToke
           const payload = t.slice(5).trim()
           if (payload === '[DONE]') {
             yield* flushEvent()
+            sseDone = true
             continue
           }
           dataLines.push(payload)
@@ -653,12 +696,18 @@ async function* streamGemini({ baseUrl, apiKey, model, messages, signal, maxToke
           })
         // 只吐思考、没有正文 → 配额被思考耗尽或模型端未产出，放大输出上限重试
         if (gotReasoning && !gotContent) {
-          throw Object.assign(new Error('模型只输出了思考过程、未返回正文（已尝试自动放大输出上限重试，请稍候）'), {
+          throw Object.assign(new Error(`模型只输出了思考过程、未返回正文（本次输出上限 ${effMax} token）`), {
             reasoningOnly: true
           })
         }
         const truncated = geminiFinish === 'MAX_TOKENS' || geminiFinish === 'LENGTH'
-        yield { type: 'meta', finishReason: geminiFinish, truncated }
+        yield {
+          type: 'meta',
+          finishReason: geminiFinish,
+          truncated,
+          ...(cachedTokens !== undefined ? { cachedTokens } : {}),
+          ...(!geminiFinish && !sseDone ? { incomplete: true } : {})
+        }
       } finally {
         clearInterval(watchdog)
         try {
@@ -687,7 +736,7 @@ async function* streamGemini({ baseUrl, apiKey, model, messages, signal, maxToke
       }
       lastErr = err
       // 只思考没正文：放大 maxOutputTokens 重试
-      const growBudget = err.reasoningOnly && effMax < MAX_OUTPUT_TOKENS
+      const growBudget = err.reasoningOnly && effMax < outputCeiling
       const retryable =
         !emitted &&
         (err.retryable ||

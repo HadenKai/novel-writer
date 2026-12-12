@@ -1,8 +1,31 @@
-import { useCallback, useRef, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { Dispatch, SetStateAction } from 'react'
 import { api } from '../api'
 import { useJobPoll } from '../useJobPoll'
 import type { GenJob } from '../../types'
+
+// 已取得 202 的任务可直接交给 SSE / 增量轮询，避免额外一次全量查询失败时丢失任务编号。
+export function acceptedJob(
+  id: string,
+  novelId: string,
+  scope: Pick<GenJob, 'type'> &
+    Partial<Pick<GenJob, 'kind' | 'sessionId' | 'chapterIndex' | 'chapterOid' | 'previewOnly' | 'previewRequestId'>>
+): GenJob {
+  return {
+    id,
+    novelId,
+    kind: 'write',
+    chapterIndex: null,
+    stream: '',
+    reasoning: '',
+    error: '',
+    status: 'running',
+    batch: false,
+    startedAt: Date.now(),
+    endedAt: null,
+    ...scope
+  }
+}
 
 /** startJob 的结果：失败不抛异常，交由调用方决定怎么提示 */
 export type StartJobResult = { ok: true; job: GenJob; error: '' } | { ok: false; job: null; error: string }
@@ -48,17 +71,39 @@ export function useJob(options: UseJobOptions = {}): UseJobResult {
   const settleRef = useRef(options.onSettled)
   settleRef.current = options.onSettled
 
-  useJobPoll(job?.id, job?.status, setJob, j => settleRef.current?.(j))
+  const generation = useRef(0)
+  const settled = useRef('')
+  useEffect(
+    () => () => {
+      generation.current++
+    },
+    []
+  )
+  useJobPoll(job?.id, job?.status, setJob, undefined, id => {
+    setJob(old =>
+      old?.id === id && old.status === 'running'
+        ? { ...old, status: 'error', error: '任务已过期或本地服务已重启。请核对已保存的内容，未自动重试。' }
+        : old
+    )
+  })
+  // 快速任务在首次 GET 时可能已经结束，和流式结束走同一个收尾入口。
+  useEffect(() => {
+    if (!job || job.status === 'running' || settled.current === job.id) return
+    settled.current = job.id
+    settleRef.current?.(job)
+  }, [job])
 
   // stop 需要读到最新的 job，但不能把 job 放进 useCallback 依赖（会让 stop 每次渲染都换新）
   const jobRef = useRef(job)
   jobRef.current = job
 
   const claimRunning = useCallback(async (novelId: string) => {
+    const gen = ++generation.current
     if (!claimRef.current) return
     try {
       const jobs = await api.getNovelJobs(novelId)
-      const mine = jobs.find(j => claimRef.current?.(j))
+      if (gen !== generation.current) return
+      const mine = jobs.find(j => j.novelId === novelId && claimRef.current?.(j))
       if (mine) setJob(mine)
     } catch {
       // 认领失败不影响新任务启动，静默即可
@@ -66,10 +111,11 @@ export function useJob(options: UseJobOptions = {}): UseJobResult {
   }, [])
 
   const startJob = useCallback(async (run: () => Promise<{ jobId: string }>): Promise<StartJobResult> => {
+    const gen = ++generation.current
     try {
       const { jobId } = await run()
       const j = await api.getJob(jobId)
-      setJob(j)
+      if (gen === generation.current) setJob(j)
       return { ok: true, job: j, error: '' }
     } catch (e) {
       return { ok: false, job: null, error: (e as Error).message }

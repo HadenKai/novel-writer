@@ -178,15 +178,19 @@ async function detachNovelsFromModels(idSet) {
   }
 }
 
-/** 解析书名→模型连接信息（app.mjs 的任务执行器要用） */
+/** 旧版按名称保存的选择只认唯一匹配。显式选择失效时，不能把书稿转给其他模型。 */
+export function selectModel(list, modelId) {
+  if (modelId == null || modelId === '') return list.find(m => m.isDefault) || list[0] || null
+  if (typeof modelId !== 'string' || !modelId.trim()) return null
+  const key = modelId.trim()
+  const exact = list.find(m => m.id === key)
+  if (exact) return exact
+  const names = list.filter(m => String(m.name || '').trim() === key)
+  return names.length === 1 ? names[0] : null
+}
+
 export function resolveConn(modelId) {
-  const list = listModels()
-  const key = String(modelId || '').trim()
-  const m =
-    list.find(x => x.id === key) ||
-    list.find(x => String(x.name || '').trim() === key) ||
-    list.find(x => x.isDefault) ||
-    list[0]
+  const m = selectModel(listModels(), modelId)
   if (!m) return null
   return {
     id: m.id,
@@ -493,8 +497,7 @@ export function registerModelRoutes(app) {
   })
 
   // 用指定配置试一次最小请求，验证密钥可用。
-  // 必须按 id 精确查找：resolveConn 有「默认→列表第一个」的兜底链路，
-  // 拿它测试不存在的 id 会拿别的模型发真实请求并返回 ok，误导用户以为被测配置可用。
+  // 测试配置只认 ID，不按旧版名称匹配。
   app.post('/api/models/:id/test', async (req, res) => {
     const m = listModels().find(x => x.id === req.params.id)
     if (!m) return res.status(404).json({ error: '模型不存在' })

@@ -1,10 +1,14 @@
-// 研讨页状态驻留：输入草稿 + 选段 + 滚动位置，按「书 + 会话」保存。
-// 组件会因路由切换被卸载，靠模块内存 + sessionStorage 保持「离开再回来」时的页面状态；
-// 多会话下每会话各存一份草稿，互不干扰。
+// 输入、选段与排队文字按书和会话存放。附件与临时高风险授权不写入存储。
+export interface QueuedMessage {
+  id: string
+  text: string
+}
 export interface ChatDraft {
   input: string
+  pendingRequestId?: string
   selChapter: number
   selParas: number[]
+  queued: QueuedMessage[]
 }
 
 const KEY = (id: string, sid?: string) => `chatDraft:${id}:${sid || '_'}`
@@ -17,12 +21,19 @@ export function getChatDraft(id: string, sid?: string): ChatDraft {
   const hit = mem.get(k)
   if (hit) return hit
   try {
-    const raw = sessionStorage.getItem(k)
+    const raw = localStorage.getItem(k) ?? sessionStorage.getItem(k)
     if (raw) {
       const d = JSON.parse(raw) as ChatDraft
       if (d && typeof d.input === 'string' && typeof d.selChapter === 'number') {
         const norm: ChatDraft = {
           input: d.input,
+          pendingRequestId:
+            typeof d.pendingRequestId === 'string' && /^[a-z0-9_-]{1,64}$/i.test(d.pendingRequestId)
+              ? d.pendingRequestId
+              : undefined,
+          queued: Array.isArray(d.queued)
+            ? d.queued.filter(q => q && typeof q.id === 'string' && typeof q.text === 'string' && q.text.trim())
+            : [],
           selChapter: d.selChapter > 0 ? Math.floor(d.selChapter) : 0,
           selParas: Array.isArray(d.selParas) ? [...new Set(d.selParas.map(Number).filter(n => n > 0))] : []
         }
@@ -33,20 +44,79 @@ export function getChatDraft(id: string, sid?: string): ChatDraft {
   } catch {
     /* 忽略损坏数据 */
   }
-  const empty: ChatDraft = { input: '', selChapter: 0, selParas: [] }
+  const empty: ChatDraft = { input: '', selChapter: 0, selParas: [], queued: [] }
   mem.set(k, empty)
   return empty
 }
 
-export function setChatDraft(id: string, patch: Partial<ChatDraft>, sid?: string): void {
+export function setChatDraft(id: string, patch: Partial<ChatDraft>, sid?: string): boolean {
   const k = KEY(id, sid)
-  const d = { ...getChatDraft(id, sid), ...patch }
+  const prev = getChatDraft(id, sid)
+  const d = { ...prev, ...patch }
+  // 修改文本或引用后属于新请求。只改排队文字时，保留原消息的回执编号。
+  if (
+    !('pendingRequestId' in patch) &&
+    (prev.input !== d.input || prev.selChapter !== d.selChapter || prev.selParas !== d.selParas)
+  ) {
+    delete d.pendingRequestId
+  }
   mem.set(k, d)
   try {
-    sessionStorage.setItem(k, JSON.stringify(d))
+    if (d.input || d.selChapter || d.queued.length || d.pendingRequestId) localStorage.setItem(k, JSON.stringify(d))
+    else localStorage.removeItem(k)
+    sessionStorage.removeItem(k)
+    return true
   } catch {
-    /* 忽略 */
+    // 超出配额时不能把旧草稿误报成已保存。
+    return false
   }
+}
+
+/** 仅对已落盘的消息销账。等待回执时新写的文字不属于旧请求。 */
+export function reconcileChatDraft(id: string, sid: string, accepted: Set<string>) {
+  const draft = getChatDraft(id, sid)
+  const clear = !!draft.pendingRequestId && accepted.has(draft.pendingRequestId)
+  const queued = draft.queued.filter(q => !accepted.has(q.id))
+  if (!clear && queued.length === draft.queued.length) return true
+  return setChatDraft(
+    id,
+    {
+      queued,
+      ...(clear ? { input: '', selChapter: 0, selParas: [], pendingRequestId: undefined } : {})
+    },
+    sid
+  )
+}
+
+export function forgetChatDraft(id: string, sid?: string) {
+  const keys = [KEY(id, sid), SK(id, sid)]
+  keys.forEach(key => mem.delete(key))
+  try {
+    for (const key of keys) {
+      localStorage.removeItem(key)
+      sessionStorage.removeItem(key)
+    }
+    if (sid === getLastSession(id)) setLastSession(id, '')
+  } catch {
+    return false
+  }
+  return true
+}
+
+export function forgetBookDrafts(id: string) {
+  const prefix = 'chatDraft:' + id + ':'
+  for (const key of mem.keys()) if (key.startsWith(prefix)) mem.delete(key)
+  try {
+    for (const storage of [localStorage, sessionStorage]) {
+      for (const key of Object.keys(storage)) {
+        if (key.startsWith(prefix) || key.startsWith('chatScroll:' + id + ':') || key === LK(id))
+          storage.removeItem(key)
+      }
+    }
+  } catch {
+    return false
+  }
+  return true
 }
 
 export function setChatScroll(id: string, top: number, sid?: string): void {
@@ -69,7 +139,7 @@ export function getChatScroll(id: string, sid?: string): number {
 // ── 记住每本书最后停留的会话，重新进入时直接续上 ──
 export function getLastSession(id: string): string {
   try {
-    return sessionStorage.getItem(LK(id)) || ''
+    return localStorage.getItem(LK(id)) ?? sessionStorage.getItem(LK(id)) ?? ''
   } catch {
     return ''
   }
@@ -77,7 +147,8 @@ export function getLastSession(id: string): string {
 
 export function setLastSession(id: string, sid: string): void {
   try {
-    sessionStorage.setItem(LK(id), sid)
+    localStorage.setItem(LK(id), sid)
+    sessionStorage.removeItem(LK(id))
   } catch {
     /* 忽略 */
   }
@@ -104,7 +175,7 @@ export function getAgentFlags(): AgentFlags {
       const d = JSON.parse(raw) as Partial<AgentFlags>
       flagsMem = {
         butler: typeof d.butler === 'boolean' ? d.butler : DEFAULT_FLAGS.butler,
-        allowDangerous: typeof d.allowDangerous === 'boolean' ? d.allowDangerous : DEFAULT_FLAGS.allowDangerous
+        allowDangerous: false
       }
       return flagsMem
     }
@@ -116,7 +187,7 @@ export function getAgentFlags(): AgentFlags {
 }
 
 export function setAgentFlags(patch: Partial<AgentFlags>): void {
-  const next = { ...getAgentFlags(), ...patch }
+  const next = { ...getAgentFlags(), ...patch, allowDangerous: false }
   flagsMem = next
   try {
     localStorage.setItem(FK, JSON.stringify(next))

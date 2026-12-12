@@ -1,0 +1,49 @@
+/* Closed controls become inert immediately; visibility waits only for the exit fade. */
+.editor-document .editor-ai[data-open] {
+  animation: none;
+  opacity: 0;
+  visibility: hidden;
+  pointer-events: none;
+  transform: translateX(12px);
+  transition:
+    opacity 160ms ease-out,
+    transform 160ms ease-out,
+    visibility 0s linear 160ms;
+}
+
+.editor-document .editor-ai[data-open='true'] {
+  opacity: 1;
+  visibility: visible;
+  pointer-events: auto;
+  transform: none;
+  transition-delay: 0s;
+}
+
+.editor-document .editor-ai-trigger[aria-expanded='true'] {
+  border-color: var(--gold);
+  background: color-mix(in srgb, var(--gold) 14%, var(--panel));
+}
+
+.editor-document .editor-ai-trigger:focus-visible,
+.editor-document .editor-ai:focus-visible,
+.editor-document .editor-ai :focus-visible {
+  outline: 2px solid var(--gold);
+  outline-offset: -2px;
+}
+
+@media (prefers-reduced-motion: reduce) {
+  .editor-document .editor-ai[data-open],
+  .editor-document .editor-ai-trigger {
+    transform: none;
+    transition: none;
+    animation: none;
+  }
+
+  .editor-document .editor-ai :is(button, textarea, input) {
+    transition: none;
+  }
+
+  .editor-document .editor-ai-stage::before {
+    animation: none;
+  }
+}

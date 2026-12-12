@@ -1,0 +1,6 @@
+# Match Prettier's LF setting on Windows checkouts, including GitHub Actions.
+* text=auto eol=lf
+*.ico binary
+*.png binary
+*.jpg binary
+*.webp binary

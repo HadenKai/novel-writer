@@ -68,6 +68,14 @@ export default function MenuSelect({
   const selectedIndex = options.findIndex(o => o.value === value)
   const current = selectedIndex >= 0 ? options[selectedIndex] : null
 
+  const firstEnabled = options.findIndex(o => !o.disabled)
+  const lastEnabled = () => {
+    for (let i = options.length - 1; i >= 0; i--) {
+      if (!options[i].disabled) return i
+    }
+    return -1
+  }
+
   const place = useCallback(() => {
     const el = btnRef.current
     if (!el) return
@@ -79,7 +87,7 @@ export default function MenuSelect({
     // 先估一个面板高度：装得下就往下开（与常规下拉一致），装不下才往上翻
     const estimated = Math.min(320, options.length * 30 + 24)
     const up = below < estimated && above > below
-    const width = Math.max(panelWidth || 0, r.width, 176)
+    const width = Math.min(Math.max(panelWidth || 0, r.width, 176), vw - 16)
     const maxHeight = Math.max(132, Math.min(320, up ? above : below))
     // 靠近右边缘时改为右对齐，避免面板被视口截断
     let left = align === 'right' || r.left + width > vw - 8 ? r.right - width : r.left
@@ -89,16 +97,16 @@ export default function MenuSelect({
 
   const close = useCallback((focusBack = false) => {
     setOpen(false)
-    if (focusBack) btnRef.current?.focus()
+    if (focusBack) btnRef.current?.focus({ preventScroll: true })
   }, [])
 
   const openMenu = useCallback(
     (fromIndex?: number) => {
       if (disabled) return
-      setActive(fromIndex ?? (selectedIndex >= 0 ? selectedIndex : 0))
+      setActive(current && !current.disabled ? selectedIndex : (fromIndex ?? firstEnabled))
       setOpen(true)
     },
-    [disabled, selectedIndex]
+    [disabled, current, selectedIndex, firstEnabled]
   )
 
   // 打开后按视口空间定位。面板 portal 到 body：container-type / 保留 transform 的祖先
@@ -172,12 +180,12 @@ export default function MenuSelect({
       case 'Home':
         if (!open) return
         e.preventDefault()
-        setActive(0)
+        setActive(firstEnabled)
         return
       case 'End':
         if (!open) return
         e.preventDefault()
-        setActive(options.length - 1)
+        setActive(lastEnabled())
         return
       case 'Enter':
       case ' ':

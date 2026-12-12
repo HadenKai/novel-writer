@@ -178,8 +178,8 @@ export type AgentMode = 'chat' | 'delegate' | 'full'
 
 export const AGENT_MODES: { id: AgentMode; icon: string; label: string; hint: string }[] = [
   { id: 'chat', icon: 'shield', label: '只讨论', hint: '管家只分析、给建议，不改动作品' },
-  { id: 'delegate', icon: 'check', label: '代改执行', hint: '可改设定/大纲/正文、触发生成任务，每条改动可撤销' },
-  { id: 'full', icon: 'warn', label: '完全访问', hint: '不再询问，可直接删书/删章/清空正文' }
+  { id: 'delegate', icon: 'check', label: '代改执行', hint: '可修改设定、大纲与正文，写入素材库并启动模型任务' },
+  { id: 'full', icon: 'warn', label: '本轮高风险', hint: '仅下一次直接发送可删书、删章或清空正文' }
 ]
 
 export function modeToFlags(mode: AgentMode): AgentFlags {
